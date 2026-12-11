@@ -26,9 +26,9 @@ Add an `IF NOT EXISTS` table for flights containing:
 - UTC departure and arrival ISO strings
 - scheduled/cancelled status
 - integer optimistic-lock version
-- unique database constraints appropriate to the idempotency model
+- primary key for the stable text `id`
 
-Use a unique constraint on flight ID and indexes for aircraft plus departure/time lookups.
+Add only the necessary primary keys/uniqueness constraints and one index on aircraft plus departure time. Keep the schema deliberately small: no triggers, event log, or separate scheduling infrastructure.
 
 ### Idempotency persistence
 
@@ -66,45 +66,30 @@ A key with the same canonical body returns the existing flight with `201`; a key
 
 ### PATCH
 
-1. Validate the flight ID and malformed body fields.
-2. Return `404 not_found` when the flight does not exist.
-3. Check whether it is cancelled before applying either reschedule or cancellation.
-4. Check the submitted version before mutating.
-5. Apply only one allowed change shape: new `departsAt`, or `status: "cancelled"`.
-6. For reschedule, validate the date and route-derived arrival, then use a transaction to recheck version/cancellation and aircraft conflicts.
-7. Increment version exactly once for a successful change.
-8. Return `409 stale_version` with the current flight for a stale version.
-9. Return `409 flight_cancelled` before stale-version/cancelled precedence where both apply.
-10. Return `409 aircraft_busy` with the blocking flight for a reschedule conflict.
+1. Validate the request body shape and allowed change fields. Validate any supplied departure's format early enough to honor the assessment's `invalid_request` precedence.
+2. Begin a transaction and read the current flight inside it.
+3. Return `404 not_found` when it does not exist.
+4. Compare the submitted version with the current version; return `409 stale_version` with the current flight when it differs.
+5. If the version matches, return `409 flight_cancelled` when it is already cancelled.
+6. For reschedules, validate route-derived arrival and check aircraft availability against the transaction's current scheduled flights.
+7. Update atomically, incrementing version exactly once.
+8. For a schedule conflict, return `409 aircraft_busy` with the blocking flight.
 
-The error table defines priority. For simultaneous PATCH operations, version and scheduling checks occur inside the same serialized transaction. No API implementation step should issue SQL outside the transaction for mutations.
+The version check, state-dependent decisions, and update must be in the same serialized transaction. The assessment's explicit precedence is authoritative: if a flight is cancelled and the submitted version is stale, return `409 stale_version` with the current flight; return `flight_cancelled` only when the submitted version matches. The assessment also puts malformed `invalid_request` first, so malformed shape/value handling must preserve that contract.
 
 ## 5. Aircraft turnaround algorithm
 
-For every scheduled flight, compute:
+Represent each flight's aircraft occupancy as the half-open interval `[departure, arrival + 45 minutes)`. A candidate conflicts with another scheduled flight iff:
 
-- departure: parsed `departsAt`
-- arrival: parsed `arrivesAt`
-- candidate new arrival: departure plus `flightMinutes(origin, destination)`
+`candidateStart < existingEnd && existingStart < candidateEnd`
 
-Ignore the flight itself and cancelled flights. Conflict exists when either interval overlaps the candidate's `flightMinutes` + 45-minute ground period outside a valid boundary:
+The end is exclusive, so a gap of exactly 45 minutes is allowed; a gap of 44 minutes or overlapping flights conflicts. Ignore cancelled flights and exclude the flight being rescheduled. This single interval test covers conflicts both before and after the candidate. Select the blocking flight deterministically (earliest departure, then stable ID).
 
-- candidate departs before another departure and candidate arrival/45-minute turnaround does not end on or before that flight's departure;
-- candidate departure is too close after another flight's arrival/ground turnaround;
-- or the intervals overlap after accounting for duration.
-
-A precise pairwise condition is:
-
-`candidateDepart < existingArrive + 45m` and
-`existingDepart < candidateArrive + 45m`
-
-This direction uses the 45-minute minimum on both sides and also flags both overlap directions correctly. Exactly 45 minutes is allowed because the rule should require `newDeparture >= existingArrival + 45`, or `newArrival + 45 <= existingDeparture`.
-
-When a conflict is found, return the deterministic “flight in the way” row, preferably the earliest conflicting departure. Cancelled flights remain in persistence but are excluded.
+Use `flightMinutes()` from `shared/fleet.ts` to calculate each arrival. Cancelled flights remain in persistence but do not occupy the aircraft.
 
 ## 6. Concurrency and crash correctness
 
-- All mutation decisions and writes use `Database.transaction()`, whose serialized `BEGIN IMMEDIATE` behavior prevents lost updates.
+- All mutation reads that affect decisions, validation depending on current database state, and writes use `Database.transaction()`, whose serialized `BEGIN IMMEDIATE` behavior prevents lost updates.
 - Idempotency key lookup and flight insert are one transaction, preventing two simultaneous first attempts or crash windows from producing duplicates.
 - PATCH mutations re-read the current flight and all scheduled flights inside the transaction.
 - SQLite's WAL and committed return semantics preserve confirmed writes across SIGKILL.
@@ -124,7 +109,8 @@ When a conflict is found, return the deterministic “flight in the way” row, 
 ### Semantics and accessibility
 
 - Render a `<table aria-label="Flights">` with registration, origin, destination, formatted local text, and status.
-- Format UTC ISO strings as `YYYY-MM-DD HH:mm`, never timezone-convert in display.
+- Format returned ISO timestamps as UTC `YYYY-MM-DD HH:mm`, never using local timezone display conversion.
+- Interpret `datetime-local` component values as UTC explicitly when constructing the API ISO timestamp; do not call `new Date(value).toISOString()` on a local-time value because that applies the machine's timezone.
 - Airport filter shows a flight only if origin or destination equals the selected airport.
 - Render the booking form with `<form aria-label="Book a flight">`, plain labeled `<select>/<input>/<button>` controls, and a Book button.
 - Registration options use `RB-101` style labels while values use aircraft IDs.
@@ -136,12 +122,14 @@ When a conflict is found, return the deterministic “flight in the way” row, 
 ### Booking
 
 - Keep every entered value in component state across API failures.
-- Generate one idempotency key per logical form submission session.
-- Keep the key stable during double-clicks or retries caused by a lost answer.
+- Generate one idempotency key per logical booking attempt.
+- Keep the key stable during double-clicks, busy refusals, and network retries; do not create a fresh key for a timeout.
+- If the user changes booking details after a failed attempt, treat that as a new logical request and generate a new key.
+- Disable Book while the request is actively pending, while retaining the stable key as the correctness mechanism.
 - On success, add or replace the returned flight, clear only success-safe form state, and clear the problem.
-- On `key_reused` or `invalid_request`, show the API message and preserve fields.
-- Double-click prevention may combine disabled-in-flight state and stable key reuse; stale UI locks must not prevent later user correction.
-- If a prior answer was lost, retry without generating a new key so the server returns the original `201`.
+- After success, clear the form and prepare a fresh key for the next booking.
+- On `key_reused`, `invalid_request`, or `aircraft_busy`, show the API message and preserve fields.
+- If a prior answer was lost, retry with the original key so the server returns the original booking, even if it has since been changed or cancelled.
 
 ### Rescheduling
 
@@ -161,13 +149,14 @@ When a conflict is found, return the deterministic “flight in the way” row, 
 
 ## 8. Live updates (Part C, optional)
 
-Choose Server-Sent Events for the simplest Express/React fit:
+Choose Server-Sent Events for the simplest Express/React fit, only after required Parts A and B pass their gates:
 
 - Add `GET /api/flights/events` using `text/event-stream`, before `/:id` routes to avoid route shadowing.
-- Keep in-memory subscribers; on successful mutation broadcast the full latest flight list or the changed flight.
+- Keep in-memory subscribers; notify clients about the changed flight only after the database transaction commits.
 - Set heartbeat comments and disable proxy buffering if needed.
-- On the board, open `EventSource('/api/flights/events')`, replace flight state from complete snapshots, and reconnect automatically.
-- Add periodic polling fallback and an SSE reconnect interval because an open board must catch up after server restart.
+- On the board, open `EventSource('/api/flights/events')`; notifications trigger an authoritative `GET /api/flights` rather than carrying a potentially stale full snapshot.
+- Fetch the authoritative list when an EventSource connection opens/reopens; SSE does not replay missed updates by itself.
+- Add periodic polling fallback to ensure an open board catches up after server restart.
 - Make the UI robust if EventSource is unavailable or HTTP fetch fails.
 - Target 2-second propagation and 5-second restart catch-up.
 
@@ -184,6 +173,7 @@ Treat this as lower priority than Part A/B. A well-tested polling fallback can m
   - repeat booking with same key/same body and key reuse mismatch;
   - stale PATCH version;
   - cancellation and subsequent change refusal;
+  - a cancelled flight with a stale submitted version returns `stale_version` and the current flight;
   - not-found, malformed request, unknown aircraft/airport, same origin/destination;
   - 20 concurrent bookings and 80 concurrent crash/idempotency scenarios.
 
@@ -202,15 +192,20 @@ Treat this as lower priority than Part A/B. A well-tested polling fallback can m
 - Restart a server and verify retained data and repeatable idempotency.
 - Test live updates only after required paths pass.
 
-## 10. Implementation sequence
+## 10. Gated implementation sequence
 
-1. Implement and verify the SQLite schema and `Flight`/idempotency persistence.
-2. Implement API validation, transaction helpers, and error responses.
-3. Implement GET/POST/PATCH in that order.
-4. Add API tests and run targeted API verification.
-5. Implement FlightBoard data loading and accessible flight table.
-6. Implement booking form and mutation handling.
-7. Implement reschedule/cancel interactions and stale-version alert behavior.
-8. Add board tests and run the board suite.
-9. Implement CSS/accessibility refinements only where needed.
-10. Implement Part C SSE/poll fallback, then verify live and restart catch-up.
+Do not advance because code appears complete; advance only after the phase's stated checks pass.
+
+1. **Schema and persistence:** implement minimal restart-safe flights/idempotency tables. Gate: server starts repeatedly with schema applied.
+2. **Scheduling helper:** implement half-open occupancy intervals and deterministic conflict selection. Gate: tests prove 45-minute gap allowed, 44-minute gap rejected, overlap rejected, cancelled ignored, and self excluded on reschedule.
+3. **GET:** return all records, including cancelled, ordered by departure and stable tie-breaker. Gate: endpoint ordering and shape tests pass.
+4. **POST:** validate, check availability, and persist flight plus idempotency mapping atomically. Gate: same-key repeat returns original; key mismatch returns `key_reused`; refused request does not consume key; simultaneous requests preserve invariant.
+5. **PATCH:** implement request validation, transaction-current reads, precedence, stale-version handling, cancellation, and schedule checks. Gate: tests cover stale version, cancellation, conflict, not-found, malformed requests, and concurrent updates.
+6. **API verification:** run focused API tests including 20 simultaneous requests and 80 bookings with crash/restart retries. Gate: required API scenarios pass and typecheck passes before UI work.
+7. **Board data/table/filter:** load authoritative flights, accessible table, UTC presentation, map selection filter. Gate: initial load, sort, filter, and accessible names pass.
+8. **Booking:** implement UTC-safe datetime conversion, stable idempotency key lifecycle, pending-button disable, field retention, and success reset. Gate: success, refusal, double-click, lost-answer retry, and changed-details/new-key tests pass.
+9. **Reschedule/cancel:** capture version, submit conditional changes, reconcile stale response using server's current flight, and preserve/report errors. Gate: successful own changes and stale colleague-change tests pass.
+10. **UI verification:** run board tests, public tests, and typecheck. Gate: all required Part B interaction checks pass.
+11. **Optional live updates:** add post-commit SSE notifications and authoritative refresh on event/reconnect, with polling fallback. Gate: colleague changes propagate within 2 seconds and restart catch-up within 5 seconds.
+
+At the API design checkpoint, explain the transaction boundary, occupancy interval, error precedence, idempotency atomicity, and boundary cases before proceeding from scheduling helper/schema into endpoint implementation.
