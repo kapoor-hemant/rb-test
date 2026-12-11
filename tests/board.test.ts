@@ -215,3 +215,21 @@ test("the list is sorted by departure and stale cancellation reconciles", async 
     board.row("RB-101", "LAX", "SFO", "2026-12-07 14:30", "Cancelled"),
   );
 });
+
+test("datetime-local UTC submission is timezone independent", async () => {
+  board = await openBoard();
+  await board.fillBooking({
+    aircraft: "RB-103",
+    from: "LAX",
+    to: "SFO",
+    departure: "2026-12-07T14:30",
+  });
+  await board.user.click(screen.getByRole("button", { name: "Book" }));
+  await waitFor(() =>
+    board.row("RB-103", "LAX", "SFO", "2026-12-07 14:30", "Scheduled"),
+  );
+
+  const flights = await board.server.list();
+  expect(flights).toHaveLength(1);
+  expect(flights[0].departsAt).toBe("2026-12-07T14:30:00.000Z");
+});

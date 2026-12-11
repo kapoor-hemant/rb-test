@@ -164,7 +164,7 @@ export function createFlightsRouter(db: Database, server: Server): Router {
     for (const subscriber of subscribers) subscriber.write("data: refresh\n\n");
   };
 
-  router.get("/events", (request, response) => {
+  router.get("/events", (_request, response) => {
     response.status(200);
     response.setHeader("Content-Type", "text/event-stream");
     response.setHeader("Cache-Control", "no-cache");
@@ -172,7 +172,7 @@ export function createFlightsRouter(db: Database, server: Server): Router {
     response.flushHeaders();
     response.write("data: refresh\n\n");
     subscribers.add(response);
-    request.on("close", () => subscribers.delete(response));
+    response.on("close", () => subscribers.delete(response));
   });
 
   const heartbeat = setInterval(() => {

@@ -365,3 +365,83 @@ The first implementation pass is complete, but the final assessment gate require
   - successful mutation responses should clear the problem region.
 - The final UI should use exact accessible role and label names without extra accessible text on plain controls.
 - The final plan/implementation may add tests and small helpers, but must not change `instruction.md` or any file listed as provided unless explicitly necessary for integration.
+
+---
+
+# Final steps
+
+# Dispatch Board: Final Implementation and Verification
+
+## 1. Implementation decisions
+
+- **Source of truth:** `instruction.md` remains unchanged.
+- **Database:** SQLite through `server/database.ts`, with restart-safe `flights` and `idempotency_keys` tables.
+- **Mutations:** reads affecting a decision, the decision, and the write run in one `Database.transaction()`.
+- **Aircraft scheduling:** each flight occupies `[departure, arrival + 45 minutes)`. Conflict is:
+  `candidateStart < existingEnd && existingStart < candidateEnd`.
+  Exactly 45 minutes is allowed; cancelled flights and the flight being rescheduled are excluded.
+- **Idempotency:** the key lookup precedes scheduling for POST. Same key and body return 201 with the original flight; a different body returns 422; refused bookings do not persist the key.
+- **Optimistic concurrency:** PATCH requires the captured version. Stale versions return the current flight. Cancellation increments the version once and removes the flight from future occupancy.
+- **Board:** React displays server-authoritative flights, explicitly converts `datetime-local` values to UTC, retains failed form values, captures reschedule versions, and reconciles stale responses.
+- **Live updates:** SSE sends refresh hints after committed mutations. One-second polling and a refresh-sequence guard fetch authoritative GET state. Polling remains the recovery fallback.
+- **Repository hygiene:** `data/` and SQLite WAL/SHM files are ignored; runtime database files are not tracked.
+
+## 2. Verified implementation
+
+- GET returns scheduled and cancelled flights in deterministic departure/ID order.
+- POST validates shape, UTC ISO format, aircraft, airports, origin/destination, key reuse, and occupancy.
+- POST persists the flight and idempotency record atomically.
+- PATCH preserves invalid, not-found, stale, cancelled, and busy error precedence.
+- Board roles and labels match the assessment, with airport filtering, UTC display, immediate mutation updates, form retention, reschedule, cancel, and stale reconciliation.
+- SSE subscribers are removed on response close.
+- The 20-request fixture asserts exactly one success and exactly one persisted scheduled flight.
+- The refused-key test cancels the blocker, then retries the exact key and body successfully.
+- Mixed concurrent mutation tests verify no remaining same-aircraft occupancy overlap.
+
+## 3. Verification results
+
+### Commands
+
+- `npm run typecheck`
+- `npm test -- --run tests/api.test.ts`
+- `npm test -- --run tests/board.test.ts`
+- `npm test`
+
+### Actual results
+
+Record results only after running the final branch state:
+
+- `npm run typecheck`: passes.
+- Targeted API suite: pass 13 API tests.
+- Targeted board suite: pass 9 board tests.
+- Full suite: pass 22 tests.
+
+The 80-request crash test kills in-flight fetches and retries every original key and body after restart.
+
+The UTC timezone test runs under the Vitest `America/Toronto` environment and verifies exact UTC ISO submission.
+
+The live-update suite has SSE and polling implementation but no complete colleague-change/restart timing test. Polling is the clearly retained recovery mechanism until an integration test proves SSE timing.
+
+## 4. Known limitations and remaining work
+
+- Add a focused Part C test if practical; otherwise document polling as the verified catch-up mechanism.
+- Remove `updated-plan.md` from the final PR.
+
+## 5. Final PR boundary
+
+Do not modify:
+
+- `instruction.md`
+- `shared/`
+- `server/database.ts`
+- `server/index.ts`
+- `client/AirportMap.tsx`
+- `client/main.tsx`
+- provided test support files
+
+Do not include:
+
+- `data/`
+- `updated-plan.md`
+- SQLite main databases
+- WAL or SHM sidecars

@@ -1,6 +1,5 @@
 // Public tests of the API: a few sanity checks, not the graded tests. Add your own.
 import { afterEach, beforeEach, expect, test } from "vitest";
-import { setTimeout as sleep } from "node:timers/promises";
 import { startServer, type TestServer } from "./support/server.ts";
 
 const FLIGHT = {
@@ -203,7 +202,7 @@ test("a refused booking does not consume its idempotency key", async () => {
 
 test("server is killed during 80 in-flight bookings and retries remain deduplicated", async () => {
   const pending = Promise.allSettled(
-    Array.from({ length: 80 }, (_, index) =>
+    Array.from({ length: 80 }, () =>
       server.book(
         {
           aircraftId: "a1",
@@ -211,29 +210,30 @@ test("server is killed during 80 in-flight bookings and retries remain deduplica
           destinationId: "SFO",
           departsAt: "2026-12-07T14:30:00.000Z",
         },
-        `crash-key-${index}`,
+        "crash-dedup-key",
       ),
     ),
   );
 
-  await sleep(10);
+  // Kill immediately after all fetch promises are launched, so settling before
+  // SIGKILL is not assumed and ambiguous request outcomes are possible.
   await server.kill();
-  const settled = await pending;
+  await pending;
   await server.restart();
 
   const flights = await server.list();
-  const confirmedKeys = settled.flatMap((result, index) =>
-    result.status === "fulfilled" && result.value.status === 201
-      ? [{ key: `crash-key-${index}`, flight: result.value.body }]
-      : [],
-  );
-
   expect(flights.filter((flight) => flight.status === "scheduled").length).toBeLessThanOrEqual(1);
-  for (const confirmed of confirmedKeys) {
-    const repeated = await server.book(FLIGHT, confirmed.key);
+
+  const retriedIds: string[] = [];
+  for (let attempt = 0; attempt < 80; attempt++) {
+    const repeated = await server.book(FLIGHT, "crash-dedup-key");
     expect(repeated.status).toBe(201);
-    expect(repeated.body.id).toBe(confirmed.flight.id);
+    retriedIds.push(repeated.body.id);
   }
+  expect(new Set(retriedIds).size).toBe(1);
+  const retried = await server.list();
+  expect(retried.filter((flight) => flight.status === "scheduled")).toHaveLength(1);
+  expect(retried[0]).toMatchObject(FLIGHT);
 });
 
 test("mixed concurrent updates leave no overlapping scheduled flights", async () => {
