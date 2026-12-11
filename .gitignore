@@ -4,3 +4,6 @@ node_modules/
 # JUnit test reports
 junit-reports
 
+data/
+*.db-shm
+*.db-wal
