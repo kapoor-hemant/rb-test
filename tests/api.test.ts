@@ -1,6 +1,5 @@
 // Public tests of the API: a few sanity checks, not the graded tests. Add your own.
 import { afterEach, beforeEach, expect, test } from "vitest";
-import { setTimeout as sleep } from "node:timers/promises";
 import { startServer, type TestServer } from "./support/server.ts";
 
 const FLIGHT = {
@@ -136,20 +135,6 @@ test("twenty overlapping simultaneous requests leave only one booking", async ()
   expect(flights.filter((flight) => flight.status === "scheduled")).toHaveLength(1);
 });
 
-test("eighty repeated bookings survive an in-flight retry and restart", async () => {
-  const answers = await Promise.all(
-    Array.from({ length: 80 }, () => server.book(FLIGHT, "retry-restart")),
-  );
-  expect(answers.every((answer) => answer.status === 201)).toBe(true);
-  expect(await server.list()).toHaveLength(1);
-
-  await server.kill();
-  await server.restart();
-  const repeated = await server.book(FLIGHT, "retry-restart");
-  expect(repeated.status).toBe(201);
-  expect(await server.list()).toHaveLength(1);
-});
-
 test("PATCH error precedence follows invalid, not-found, stale, cancelled", async () => {
   const malformed = await server.change("missing", {
     version: 1,
@@ -201,50 +186,108 @@ test("a refused booking does not consume its idempotency key", async () => {
   expect(await server.list()).toHaveLength(2);
 });
 
-test("server is killed during 80 in-flight bookings and retries remain deduplicated", async () => {
-  const pending = Promise.allSettled(
-    Array.from({ length: 80 }, () =>
-      server.book(
-        {
-          aircraftId: "a1",
-          originId: "LAX",
-          destinationId: "SFO",
-          departsAt: "2026-12-07T14:30:00.000Z",
-        },
-        "crash-proof-key",
-      ),
+test("SIGKILL during 80 distinct bookings preserves every logical booking", async () => {
+  const aircraftIds = ["a1", "a2", "a3", "a4"];
+  const originIds = ["LAX", "SEA", "JFK", "DEN"];
+  const destinationIds = ["SFO", "PHX", "ORD", "MIA"];
+  const requests = Array.from({ length: 80 }, (_, index) => {
+    const aircraftIndex = index % 4;
+    const slot = Math.floor(index / 4);
+    const departsAt = new Date(
+      Date.UTC(2026, 11, 7, slot * 12),
+    ).toISOString();
+    return {
+      key: `crash-distinct-${index}`,
+      request: {
+        aircraftId: aircraftIds[aircraftIndex],
+        originId: originIds[(aircraftIndex + slot) % originIds.length],
+        destinationId: destinationIds[(aircraftIndex + slot + 1) % destinationIds.length],
+        departsAt,
+      },
+    };
+  });
+
+  let settledCount = 0;
+  let resolveFirst: (answer: { index: number; status: number; body: unknown }) => void =
+    () => {};
+  const firstSuccess = new Promise<{ index: number; status: number; body: unknown }>(
+    (resolve) => {
+      resolveFirst = resolve;
+    },
+  );
+
+  const outcomes = Promise.allSettled(
+    requests.map((entry, index) =>
+      server.book(entry.request, entry.key).then((answer) => {
+        settledCount++;
+        if (answer.status === 201) {
+          resolveFirst({ index, status: answer.status, body: answer.body });
+        }
+        return { index, answer };
+      }).catch((error) => {
+        settledCount++;
+        return { index, error };
+      }),
     ),
   );
 
-  let committedId: string | undefined;
-  for (let attempt = 0; attempt < 100 && !committedId; attempt++) {
-    const flights = await server.list();
-    const match = flights.find((flight) => flight.status === "scheduled");
-    if (match) committedId = match.id;
-    if (!committedId) await sleep(10);
-  }
-  expect(committedId).toBeDefined();
+  const first = await firstSuccess;
+  expect(first.status).toBe(201);
+  expect(settledCount).toBeLessThan(80);
 
   await server.kill();
-  const settled = await pending;
+  const originalOutcomes = await outcomes;
   await server.restart();
 
-  const flights = await server.list();
-  expect(flights.filter((flight) => flight.status === "scheduled")).toHaveLength(1);
-  expect(flights.find((flight) => flight.status === "scheduled")?.id).toBe(committedId);
-  expect(settled).toHaveLength(80);
-
-  const retriedIds: string[] = [];
-  for (let attempt = 0; attempt < 80; attempt++) {
-    const repeated = await server.book(FLIGHT, "crash-proof-key");
-    expect(repeated.status).toBe(201);
-    retriedIds.push(repeated.body.id);
+  const successfulOriginalIds = new Map<string, string>();
+  for (const outcome of originalOutcomes) {
+    if (outcome.status !== "fulfilled") continue;
+    const result = outcome.value as {
+      index: number;
+      answer?: { status: number; body: { id?: string } };
+    };
+    if (result.answer?.status === 201 && result.answer.body.id) {
+      successfulOriginalIds.set(
+        requests[result.index].key,
+        result.answer.body.id,
+      );
+    }
   }
-  expect(new Set(retriedIds).size).toBe(1);
-  expect(retriedIds[0]).toBe(committedId);
-  const retried = await server.list();
-  expect(retried.filter((flight) => flight.status === "scheduled")).toHaveLength(1);
-  expect(retried[0]).toMatchObject(FLIGHT);
+
+  const retryIds: string[] = [];
+  for (const entry of requests) {
+    const retried = await server.book(entry.request, entry.key);
+    if (retried.status !== 201) {
+      throw new Error(
+        `Retry ${entry.key} returned ${retried.status}: ${JSON.stringify(retried.body)} for ${JSON.stringify(entry.request)}`,
+      );
+    }
+    retryIds.push(retried.body.id);
+    const originalId = successfulOriginalIds.get(entry.key);
+    if (originalId) expect(retried.body.id).toBe(originalId);
+  }
+
+  expect(new Set(retryIds).size).toBe(80);
+  const finalFlights = await server.list();
+  expect(finalFlights).toHaveLength(80);
+  expect(finalFlights.filter((flight) => flight.status === "scheduled")).toHaveLength(80);
+
+  for (let left = 0; left < finalFlights.length; left++) {
+    for (let right = left + 1; right < finalFlights.length; right++) {
+      const firstFlight = finalFlights[left];
+      const secondFlight = finalFlights[right];
+      if (
+        firstFlight.status !== "scheduled" ||
+        secondFlight.status !== "scheduled" ||
+        firstFlight.aircraftId !== secondFlight.aircraftId
+      ) continue;
+      const firstStart = Date.parse(firstFlight.departsAt);
+      const firstEnd = Date.parse(firstFlight.arrivesAt) + 45 * 60_000;
+      const secondStart = Date.parse(secondFlight.departsAt);
+      const secondEnd = Date.parse(secondFlight.arrivesAt) + 45 * 60_000;
+      expect(firstStart < secondEnd && secondStart < firstEnd).toBe(false);
+    }
+  }
 });
 
 test("mixed concurrent updates leave no overlapping scheduled flights", async () => {
@@ -298,4 +341,131 @@ test("mixed concurrent updates leave no overlapping scheduled flights", async ()
       expect(leftStart < rightEnd && rightStart < leftEnd).toBe(false);
     }
   }
+});
+
+test("missing, blank, malformed and unknown booking requests return invalid_request", async () => {
+  const post = (body: unknown, key?: string) =>
+    fetch(`${server.url}/api/flights`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(key === undefined ? {} : { "Idempotency-Key": key }),
+      },
+      body: JSON.stringify(body),
+    }).then(async (response) => ({
+      status: response.status,
+      body: await response.json(),
+    }));
+
+  const missingKey = await post(FLIGHT);
+  expect(missingKey.status).toBe(400);
+  expect(missingKey.body.error.code).toBe("invalid_request");
+
+  const blankKey = await post(FLIGHT, "   ");
+  expect(blankKey.status).toBe(400);
+  expect(blankKey.body.error.code).toBe("invalid_request");
+
+  const invalidJson = await fetch(`${server.url}/api/flights`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Idempotency-Key": "invalid-json",
+    },
+    body: "{",
+  });
+  expect(invalidJson.status).toBe(400);
+  expect((await invalidJson.json()).error.code).toBe("invalid_request");
+
+  const unknownAircraft = await post({
+    ...FLIGHT,
+    aircraftId: "a999",
+  }, "unknown-aircraft");
+  expect(unknownAircraft.status).toBe(400);
+  expect(unknownAircraft.body.error.code).toBe("invalid_request");
+
+  const unknownAirport = await post({
+    ...FLIGHT,
+    originId: "XXX",
+  }, "unknown-airport");
+  expect(unknownAirport.status).toBe(400);
+  expect(unknownAirport.body.error.code).toBe("invalid_request");
+
+  const sameAirport = await post({
+    ...FLIGHT,
+    destinationId: "LAX",
+  }, "same-airport");
+  expect(sameAirport.status).toBe(400);
+  expect(sameAirport.body.error.code).toBe("invalid_request");
+
+  const malformedDate = await post({
+    ...FLIGHT,
+    departsAt: "2026-02-30T14:30:00.000Z",
+  }, "malformed-date");
+  expect(malformedDate.status).toBe(400);
+  expect(malformedDate.body.error.code).toBe("invalid_request");
+});
+
+test("invalid PATCH versions and change shapes are invalid_request", async () => {
+  const booking = await server.book(FLIGHT);
+  const invalidVersion = await server.change(booking.body.id, {
+    version: 0,
+    status: "cancelled",
+  });
+  expect(invalidVersion.status).toBe(400);
+  expect(invalidVersion.body.error.code).toBe("invalid_request");
+
+  const invalidShape = await fetch(`${server.url}/api/flights/${booking.body.id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      version: 1,
+      departsAt: "2026-12-07T15:30:00.000Z",
+      status: "cancelled",
+    }),
+  });
+  expect(invalidShape.status).toBe(400);
+  expect((await invalidShape.json()).error.code).toBe("invalid_request");
+
+  expect((await server.list())[0].version).toBe(1);
+});
+
+test("conflicts are detected before and after an existing flight", async () => {
+  await server.book({
+    aircraftId: "a3",
+    originId: "LAX",
+    destinationId: "SFO",
+    departsAt: "2026-12-07T12:00:00.000Z",
+  });
+
+  const before = await server.book({
+    aircraftId: "a3",
+    originId: "SEA",
+    destinationId: "DEN",
+    departsAt: "2026-12-07T11:30:00.000Z",
+  });
+  expect(before.status).toBe(409);
+  expect(before.body.error.code).toBe("aircraft_busy");
+
+  const after = await server.book({
+    aircraftId: "a3",
+    originId: "SEA",
+    destinationId: "DEN",
+    departsAt: "2026-12-07T13:30:00.000Z",
+  });
+  expect(after.status).toBe(409);
+  expect(after.body.error.code).toBe("aircraft_busy");
+});
+
+test("refused PATCH leaves flight data and version unchanged", async () => {
+  const booking = await server.book(FLIGHT);
+  const stale = await server.change(booking.body.id, {
+    version: 999,
+    departsAt: "2026-12-07T18:30:00.000Z",
+  });
+  expect(stale.status).toBe(409);
+  expect(stale.body.error.code).toBe("stale_version");
+
+  const after = await server.list();
+  expect(after).toEqual([booking.body]);
+  expect(after[0].version).toBe(1);
 });

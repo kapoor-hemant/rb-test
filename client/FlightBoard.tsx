@@ -254,6 +254,7 @@ export function FlightBoard() {
     return (
         <main className="board">
             <h1>Ribbit Dispatch Board</h1>
+            <p className="utc-context">All times UTC</p>
             <AirportMap
                 airports={airports}
                 flights={visibleFlights}
@@ -263,47 +264,49 @@ export function FlightBoard() {
             <section>
                 {problem ? <div role="alert">{problem}</div> : null}
                 <form aria-label="Book a flight" onSubmit={bookFlight}>
-                    <label>
-                        Aircraft
-                        <select
-                            value={aircraftId}
-                            onChange={(event) => setAircraftId(event.target.value)}
-                        >
-                            {aircraft.map((item) =>
-                                <option key={item.id} value={item.id}>{item.registration}</option>,
-                            )}
-                        </select>
-                    </label>
-                    <label>
-                        From
-                        <select
-                            value={originId}
-                            onChange={(event) => setOriginId(event.target.value)}
-                        >
-                            {airports.map((airport) =>
-                                <option key={airport.id} value={airport.id}>{airport.id}</option>,
-                            )}
-                        </select>
-                    </label>
-                    <label>
-                        To
-                        <select
-                            value={destinationId}
-                            onChange={(event) => setDestinationId(event.target.value)}
-                        >
-                            {airports.map((airport) =>
-                                <option key={airport.id} value={airport.id}>{airport.id}</option>,
-                            )}
-                        </select>
-                    </label>
-                    <label>
-                        Departure (UTC)
-                        <input
-                            type="datetime-local"
-                            value={departure}
-                            onChange={(event) => setDeparture(event.target.value)}
-                        />
-                    </label>
+                    <fieldset className="booking-fields" disabled={bookingPending}>
+                        <label>
+                            Aircraft
+                            <select
+                                value={aircraftId}
+                                onChange={(event) => setAircraftId(event.target.value)}
+                            >
+                                {aircraft.map((item) =>
+                                    <option key={item.id} value={item.id}>{item.registration}</option>,
+                                )}
+                            </select>
+                        </label>
+                        <label>
+                            From
+                            <select
+                                value={originId}
+                                onChange={(event) => setOriginId(event.target.value)}
+                            >
+                                {airports.map((airport) =>
+                                    <option key={airport.id} value={airport.id}>{airport.id}</option>,
+                                )}
+                            </select>
+                        </label>
+                        <label>
+                            To
+                            <select
+                                value={destinationId}
+                                onChange={(event) => setDestinationId(event.target.value)}
+                            >
+                                {airports.map((airport) =>
+                                    <option key={airport.id} value={airport.id}>{airport.id}</option>,
+                                )}
+                            </select>
+                        </label>
+                        <label>
+                            Departure (UTC)
+                            <input
+                                type="datetime-local"
+                                value={departure}
+                                onChange={(event) => setDeparture(event.target.value)}
+                            />
+                        </label>
+                    </fieldset>
                     <button type="submit" disabled={bookingPending}>Book</button>
                 </form>
                 <table aria-label="Flights">

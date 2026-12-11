@@ -54,6 +54,11 @@ test("a lost booking answer is safe when the user retries", async () => {
     board.row("RB-102", "SEA", "DEN", "2026-12-08 09:00", "Scheduled"),
   );
   expect(board.rows().filter((row) => row.includes("RB-102") && row.includes("SEA"))).toHaveLength(1);
+  expect(screen.queryByRole("alert")).toBeNull();
+  const form = within(screen.getByRole("form", { name: "Book a flight" }));
+  await waitFor(() =>
+    expect((form.getByLabelText("Departure (UTC)") as HTMLInputElement).value).toBe(""),
+  );
 });
 
 test("saving a stale reschedule shows the colleague's flight", async () => {
@@ -260,6 +265,125 @@ test("open board catches up after server restart", async () => {
   });
   await waitFor(
     () => board.row("RB-103", "ATL", "MIA", "2026-12-10 08:45", "Scheduled"),
+    { timeout: 5000 },
+  );
+});
+
+test("an older GET cannot overwrite a newer mutation", async () => {
+  board = await openBoard(async (server) => {
+    await server.book({
+      aircraftId: "a1",
+      originId: "LAX",
+      destinationId: "SFO",
+      departsAt: "2026-12-07T14:30:00.000Z",
+    });
+  });
+
+  let row: HTMLElement;
+  await waitFor(() => {
+    row = board.row("RB-101", "LAX", "SFO", "2026-12-07 14:30", "Scheduled");
+  });
+  row = board.row("RB-101", "LAX", "SFO", "2026-12-07 14:30", "Scheduled");
+  const originalFetch = globalThis.fetch;
+  let releaseStale!: () => void;
+  let markStarted!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseStale = resolve;
+  });
+  const started = new Promise<void>((resolve) => {
+    markStarted = resolve;
+  });
+  let delayNextGet = true;
+
+  globalThis.fetch = (async (input, init) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    const method = init?.method ?? "GET";
+    if (delayNextGet && method === "GET" && url.includes("/api/flights")) {
+      delayNextGet = false;
+      const response = await originalFetch(input, init);
+      markStarted();
+      await gate;
+      return response;
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+
+  try {
+    await started;
+    row = board.row("RB-101", "LAX", "SFO", "2026-12-07 14:30", "Scheduled");
+    await board.user.click(within(row).getByRole("button", { name: "Cancel flight" }));
+    await waitFor(() =>
+      board.row("RB-101", "LAX", "SFO", "2026-12-07 14:30", "Cancelled"),
+    );
+    releaseStale();
+    await waitFor(() =>
+      board.row("RB-101", "LAX", "SFO", "2026-12-07 14:30", "Cancelled"),
+    );
+  } finally {
+    releaseStale();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("colleague reschedule appears through live refresh", async () => {
+  board = await openBoard(async (server) => {
+    await server.book({
+      aircraftId: "a1",
+      originId: "LAX",
+      destinationId: "SFO",
+      departsAt: "2026-12-07T14:30:00.000Z",
+    });
+  });
+  const flight = (await board.server.list())[0];
+  await board.server.change(flight.id, {
+    version: flight.version,
+    departsAt: "2026-12-07T16:30:00.000Z",
+  });
+  await waitFor(
+    () => board.row("RB-101", "LAX", "SFO", "2026-12-07 16:30", "Scheduled"),
+    { timeout: 2000 },
+  );
+});
+
+test("colleague cancellation appears through live refresh", async () => {
+  board = await openBoard(async (server) => {
+    await server.book({
+      aircraftId: "a2",
+      originId: "SEA",
+      destinationId: "DEN",
+      departsAt: "2026-12-08T09:00:00.000Z",
+    });
+  });
+  const flight = (await board.server.list())[0];
+  await board.server.change(flight.id, {
+    version: flight.version,
+    status: "cancelled",
+  });
+  await waitFor(
+    () => board.row("RB-102", "SEA", "DEN", "2026-12-08 09:00", "Cancelled"),
+    { timeout: 2000 },
+  );
+});
+
+test("polling refresh works when EventSource is unavailable", async () => {
+  const originalEventSource = globalThis.EventSource;
+  Object.assign(globalThis, { EventSource: undefined });
+  board = await openBoard();
+  Object.assign(globalThis, { EventSource: originalEventSource });
+
+  await board.server.book({
+    aircraftId: "a4",
+    originId: "JFK",
+    destinationId: "ORD",
+    departsAt: "2026-12-09T11:15:00.000Z",
+  });
+  await waitFor(
+    () => board.row("RB-104", "JFK", "ORD", "2026-12-09 11:15", "Scheduled"),
     { timeout: 5000 },
   );
 });
