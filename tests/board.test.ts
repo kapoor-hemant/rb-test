@@ -233,3 +233,33 @@ test("datetime-local UTC submission is timezone independent", async () => {
   expect(flights).toHaveLength(1);
   expect(flights[0].departsAt).toBe("2026-12-07T14:30:00.000Z");
 });
+
+test("colleague booking appears through live refresh", async () => {
+  board = await openBoard();
+  await board.server.book({
+    aircraftId: "a4",
+    originId: "JFK",
+    destinationId: "ORD",
+    departsAt: "2026-12-09T11:15:00.000Z",
+  });
+  await waitFor(
+    () => board.row("RB-104", "JFK", "ORD", "2026-12-09 11:15", "Scheduled"),
+    { timeout: 2000 },
+  );
+});
+
+test("open board catches up after server restart", async () => {
+  board = await openBoard();
+  await board.server.kill();
+  await board.server.restart();
+  await board.server.book({
+    aircraftId: "a3",
+    originId: "ATL",
+    destinationId: "MIA",
+    departsAt: "2026-12-10T08:45:00.000Z",
+  });
+  await waitFor(
+    () => board.row("RB-103", "ATL", "MIA", "2026-12-10 08:45", "Scheduled"),
+    { timeout: 5000 },
+  );
+});

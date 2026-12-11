@@ -77,16 +77,19 @@ export function FlightBoard() {
     const keyRef = useRef<string | null>(null);
     const keyBodyRef = useRef<string | null>(null);
     const refreshSequenceRef = useRef(0);
+    const mutationRevisionRef = useRef(0);
     const [editingId, setEditingId] = useState<string | null>(null);
     const [editingVersion, setEditingVersion] = useState<number | null>(null);
     const [newDeparture, setNewDeparture] = useState('');
 
     const refreshFlights = async () => {
         const sequence = ++refreshSequenceRef.current;
+        const mutationRevision = mutationRevisionRef.current;
         try {
             const answer = await request('/api/flights');
             if (
                 sequence === refreshSequenceRef.current &&
+                mutationRevision === mutationRevisionRef.current &&
                 answer.status === 200 &&
                 Array.isArray(answer.body)
             ) {
@@ -96,7 +99,10 @@ export function FlightBoard() {
                 );
             }
         } catch {
-            if (sequence === refreshSequenceRef.current) {
+            if (
+                sequence === refreshSequenceRef.current &&
+                mutationRevision === mutationRevisionRef.current
+            ) {
                 setProblem('Could not reach the dispatch server');
             }
         }
@@ -127,6 +133,7 @@ export function FlightBoard() {
         : flights;
 
     const showError = (body: ErrorBody) => {
+        mutationRevisionRef.current += 1;
         const flight = body.error.flight;
         if (flight) {
             setFlights((current) => mergeFlight(current, flight));
@@ -165,6 +172,7 @@ export function FlightBoard() {
             });
             const returnedFlight = answer.body;
             if (answer.status === 201 && isFlight(returnedFlight)) {
+                mutationRevisionRef.current += 1;
                 setFlights((current) => mergeFlight(current, returnedFlight));
                 setProblem('');
                 setDeparture('');
@@ -200,6 +208,7 @@ export function FlightBoard() {
             });
             const returnedFlight = answer.body;
             if (answer.status === 200 && isFlight(returnedFlight)) {
+                mutationRevisionRef.current += 1;
                 setFlights((current) => mergeFlight(current, returnedFlight));
                 setProblem('');
                 setEditingId(null);
@@ -229,6 +238,7 @@ export function FlightBoard() {
             });
             const returnedFlight = answer.body;
             if (answer.status === 200 && isFlight(returnedFlight)) {
+                mutationRevisionRef.current += 1;
                 setFlights((current) => mergeFlight(current, returnedFlight));
                 setProblem('');
             } else if (!Array.isArray(answer.body) && isErrorBody(answer.body)) {

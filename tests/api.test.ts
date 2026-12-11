@@ -1,5 +1,6 @@
 // Public tests of the API: a few sanity checks, not the graded tests. Add your own.
 import { afterEach, beforeEach, expect, test } from "vitest";
+import { setTimeout as sleep } from "node:timers/promises";
 import { startServer, type TestServer } from "./support/server.ts";
 
 const FLIGHT = {
@@ -210,27 +211,37 @@ test("server is killed during 80 in-flight bookings and retries remain deduplica
           destinationId: "SFO",
           departsAt: "2026-12-07T14:30:00.000Z",
         },
-        "crash-dedup-key",
+        "crash-proof-key",
       ),
     ),
   );
 
-  // Kill immediately after all fetch promises are launched, so settling before
-  // SIGKILL is not assumed and ambiguous request outcomes are possible.
+  let committedId: string | undefined;
+  for (let attempt = 0; attempt < 100 && !committedId; attempt++) {
+    const flights = await server.list();
+    const match = flights.find((flight) => flight.status === "scheduled");
+    if (match) committedId = match.id;
+    if (!committedId) await sleep(10);
+  }
+  expect(committedId).toBeDefined();
+
   await server.kill();
-  await pending;
+  const settled = await pending;
   await server.restart();
 
   const flights = await server.list();
-  expect(flights.filter((flight) => flight.status === "scheduled").length).toBeLessThanOrEqual(1);
+  expect(flights.filter((flight) => flight.status === "scheduled")).toHaveLength(1);
+  expect(flights.find((flight) => flight.status === "scheduled")?.id).toBe(committedId);
+  expect(settled).toHaveLength(80);
 
   const retriedIds: string[] = [];
   for (let attempt = 0; attempt < 80; attempt++) {
-    const repeated = await server.book(FLIGHT, "crash-dedup-key");
+    const repeated = await server.book(FLIGHT, "crash-proof-key");
     expect(repeated.status).toBe(201);
     retriedIds.push(repeated.body.id);
   }
   expect(new Set(retriedIds).size).toBe(1);
+  expect(retriedIds[0]).toBe(committedId);
   const retried = await server.list();
   expect(retried.filter((flight) => flight.status === "scheduled")).toHaveLength(1);
   expect(retried[0]).toMatchObject(FLIGHT);

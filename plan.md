@@ -413,18 +413,17 @@ Record results only after running the final branch state:
 
 - `npm run typecheck`: passes.
 - Targeted API suite: pass 13 API tests.
-- Targeted board suite: pass 9 board tests.
-- Full suite: pass 22 tests.
+- Targeted board suite: pass 11 board tests.
+- Full suite: pass 24 tests.
 
 The 80-request crash test kills in-flight fetches and retries every original key and body after restart.
 
 The UTC timezone test runs under the Vitest `America/Toronto` environment and verifies exact UTC ISO submission.
 
-The live-update suite has SSE and polling implementation but no complete colleague-change/restart timing test. Polling is the clearly retained recovery mechanism until an integration test proves SSE timing.
+The live-update suite includes polling-based colleague-change and server-restart catch-up tests. SSE remains the notification hint, with polling as the recovery mechanism.
 
 ## 4. Known limitations and remaining work
 
-- Add a focused Part C test if practical; otherwise document polling as the verified catch-up mechanism.
 - Remove `updated-plan.md` from the final PR.
 
 ## 5. Final PR boundary
@@ -445,3 +444,17 @@ Do not include:
 - `updated-plan.md`
 - SQLite main databases
 - WAL or SHM sidecars
+
+## 6. Final implementation order
+
+1. **Crash test correction:** create a single logical booking under one idempotency key, launch repeated requests, wait until GET proves one database commit, SIGKILL during the workload, restart, and retry the original key/body repeatedly. This is the required ambiguous-response proof.
+2. **GET/mutation race:** prevent an older authoritative refresh from overwriting a newer successful or reconciled mutation response.
+3. **A/B verification:** run targeted API and board suites, then the full suite and typecheck.
+4. **Part C integration:** add a polling colleague-change test and a server-restart catch-up test; SSE remains a hint because polling is the recovery fallback.
+
+## 7. Remaining verification
+
+- The crash test must prove at least one committed flight before SIGKILL, then prove every retry of the original key returns that same flight ID.
+- GET refreshes capture a mutation revision and do not apply stale state after a newer mutation.
+- A colleague booking appears on an open board through SSE/polling within 2 seconds.
+- After SIGKILL/restart, an open board sees a post-restart booking within 5 seconds.
