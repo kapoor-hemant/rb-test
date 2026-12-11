@@ -1,0 +1,2 @@
+-- YOUR CODE: the database schema (SQLite). It runs every time the server starts,
+-- so write it to be safe to run again (CREATE TABLE IF NOT EXISTS ...).
