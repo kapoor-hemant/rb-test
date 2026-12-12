@@ -83,8 +83,13 @@ test("SSE error starts one fallback polling interval", async () => {
 
   await act(async () => {
     events.onerror?.();
+  });
+  expect(requestMock).toHaveBeenCalledTimes(2);
+
+  await act(async () => {
     events.onerror?.();
   });
+  expect(requestMock).toHaveBeenCalledTimes(2);
   const callsAfterErrors = requestMock.mock.calls.length;
 
   await act(async () => {
@@ -99,6 +104,7 @@ test("SSE open refreshes once and stops fallback polling", async () => {
   const events = FakeEventSource.instances[0];
 
   await act(async () => {
+    events.onerror?.();
     events.onerror?.();
   });
   const callsAfterError = requestMock.mock.calls.length;

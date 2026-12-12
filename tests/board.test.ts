@@ -399,6 +399,7 @@ test("reschedule disables both actions for only that flight until it settles", a
     expect((within(firstRow).getByRole("button", { name: "Reschedule" }) as HTMLButtonElement).disabled).toBe(true);
     expect((within(firstRow).getByRole("button", { name: "Cancel flight" }) as HTMLButtonElement).disabled).toBe(true);
     expect((within(firstRow).getByRole("button", { name: "Saving..." }) as HTMLButtonElement).disabled).toBe(true);
+    expect((within(firstRow).getByLabelText("New departure (UTC)") as HTMLInputElement).disabled).toBe(true);
   });
 
   expect((within(secondRow).getByRole("button", { name: "Reschedule" }) as HTMLButtonElement).disabled).toBe(false);
@@ -407,5 +408,6 @@ test("reschedule disables both actions for only that flight until it settles", a
   await waitFor(() => {
     expect((within(firstRow).getByRole("button", { name: "Reschedule" }) as HTMLButtonElement).disabled).toBe(false);
     expect((within(firstRow).getByRole("button", { name: "Cancel flight" }) as HTMLButtonElement).disabled).toBe(false);
+    expect((within(firstRow).getByLabelText("New departure (UTC)") as HTMLInputElement).disabled).toBe(false);
   });
 });

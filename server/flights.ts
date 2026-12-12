@@ -173,7 +173,6 @@ export function createFlightsRouter(db: Database, server: Server): Router {
     response.setHeader("Cache-Control", "no-cache");
     response.setHeader("Connection", "keep-alive");
     response.flushHeaders();
-    response.write("data: refresh\n\n");
     subscribers.add(response);
     response.on("close", () => subscribers.delete(response));
   });

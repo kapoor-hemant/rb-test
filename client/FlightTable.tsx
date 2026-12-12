@@ -86,6 +86,7 @@ export function FlightTable({
                           <input
                             type="datetime-local"
                             value={editing.newDeparture}
+                            disabled={reschedulePendingIds.has(flight.id)}
                             onChange={(event) =>
                               onEditingDepartureChange(event.target.value)
                             }

@@ -94,8 +94,10 @@ export function FlightBoard() {
                 void refreshFlights();
             };
             events.onerror = () => {
-                void refreshFlights();
-                startPolling();
+                if (polling === undefined) {
+                    void refreshFlights();
+                    startPolling();
+                }
             };
         } catch {
             startPolling();
