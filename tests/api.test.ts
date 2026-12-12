@@ -1,5 +1,7 @@
 // Public tests of the API: a few sanity checks, not the graded tests. Add your own.
 import { afterEach, beforeEach, expect, test } from "vitest";
+import { EventSource } from "eventsource";
+import { setTimeout as sleep } from "node:timers/promises";
 import { startServer, type TestServer } from "./support/server.ts";
 import { VALID_FLIGHT_REQUEST as FLIGHT } from "./fixtures.ts";
 
@@ -462,4 +464,41 @@ test("refused PATCH leaves flight data and version unchanged", async () => {
   const after = await server.list();
   expect(after).toEqual([booking.body]);
   expect(after[0].version).toBe(1);
+});
+
+test("SSE notifies only for a new booking, not an idempotent replay", async () => {
+  let notificationCount = 0;
+  const events = new EventSource(`${server.url}/api/flights/events`);
+  await new Promise<void>((resolve, reject) => {
+    events.onopen = () => resolve();
+    events.onerror = () => reject(new Error("SSE connection failed"));
+  });
+  events.onmessage = () => {
+    notificationCount++;
+  };
+
+  try {
+    const first = await server.book(FLIGHT, "sse-idempotency-key");
+    expect(first.status).toBe(201);
+    for (let attempt = 0; attempt < 100 && notificationCount < 1; attempt++)
+      await sleep(10);
+    expect(notificationCount).toBe(1);
+
+    const replay = await server.book(FLIGHT, "sse-idempotency-key");
+    expect(replay.status).toBe(201);
+    expect(replay.body.id).toBe(first.body.id);
+    await sleep(100);
+    expect(notificationCount).toBe(1);
+
+    const keyMismatch = await server.book(
+      { ...FLIGHT, originId: "SEA" },
+      "sse-idempotency-key",
+    );
+    expect(keyMismatch.status).toBe(422);
+    expect(keyMismatch.body.error.code).toBe("key_reused");
+    await sleep(100);
+    expect(notificationCount).toBe(1);
+  } finally {
+    events.close();
+  }
 });

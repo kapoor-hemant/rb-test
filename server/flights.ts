@@ -235,7 +235,7 @@ export function createFlightsRouter(db: Database, server: Server): Router {
           idempotency[0].flight_id,
         );
         return {
-          kind: "created" as const,
+          kind: "replayed" as const,
           flight: existing.length ? rowToFlight(existing[0]) : undefined,
         };
       }
@@ -295,7 +295,7 @@ export function createFlightsRouter(db: Database, server: Server): Router {
       return;
     }
 
-    notify();
+    if (result.kind === "created") notify();
     response.status(201).json(result.flight);
   });
 
