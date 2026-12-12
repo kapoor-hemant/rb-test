@@ -1,9 +1,11 @@
 // Public tests of the API: a few sanity checks, not the graded tests. Add your own.
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import type { Response as ServerResponse } from "express";
 import { EventSource } from "eventsource";
 import { setTimeout as sleep } from "node:timers/promises";
 import { startServer, type TestServer } from "./support/server.ts";
 import { VALID_FLIGHT_REQUEST as FLIGHT } from "./fixtures.ts";
+import { notifySubscribers } from "../server/flights.ts";
 
 let server: TestServer;
 beforeEach(async () => {
@@ -501,4 +503,47 @@ test("SSE notifies only for a new booking, not an idempotent replay", async () =
   } finally {
     events.close();
   }
+});
+
+test("notification write failures do not prevent POST or PATCH success", async () => {
+  const brokenDestroy = vi.fn();
+  const broken = {
+    destroyed: false,
+    writableEnded: false,
+    write: vi.fn(() => {
+      throw new Error("subscriber disconnected");
+    }),
+    destroy: brokenDestroy,
+  } as unknown as ServerResponse;
+  const healthyWrite = vi.fn(() => true);
+  const healthy = {
+    destroyed: false,
+    writableEnded: false,
+    write: healthyWrite,
+  } as unknown as ServerResponse;
+  const subscribers = new Set<ServerResponse>([broken, healthy]);
+
+  notifySubscribers(subscribers);
+  expect(subscribers.has(broken)).toBe(false);
+  expect(subscribers.has(healthy)).toBe(true);
+  expect(healthyWrite).toHaveBeenCalledWith("data: refresh\n\n");
+
+  const booking = await server.book(FLIGHT, "notification-post-key");
+  expect(booking.status).toBe(201);
+
+  notifySubscribers(subscribers);
+  expect(healthyWrite).toHaveBeenCalledTimes(2);
+
+  const changed = await server.change(booking.body.id, {
+    version: 1,
+    departsAt: "2026-12-07T15:30:00.000Z",
+  });
+  expect(changed.status).toBe(200);
+
+  notifySubscribers(subscribers);
+  expect(healthyWrite).toHaveBeenCalledTimes(3);
+
+  const replay = await server.book(FLIGHT, "notification-post-key");
+  expect(replay.status).toBe(201);
+  expect(replay.body.id).toBe(booking.body.id);
 });

@@ -28,6 +28,25 @@ interface IdempotencyRow {
   flight_id: string;
 }
 
+export function notifySubscribers(subscribers: Set<Response>): void {
+  for (const subscriber of [...subscribers]) {
+    try {
+      if (subscriber.destroyed || subscriber.writableEnded) {
+        subscribers.delete(subscriber);
+        continue;
+      }
+      subscriber.write("data: refresh\n\n");
+    } catch {
+      subscribers.delete(subscriber);
+      try {
+        subscriber.destroy();
+      } catch {
+        // Notification delivery is secondary to the database mutation.
+      }
+    }
+  }
+}
+
 const FLIGHT_SELECT_COLUMNS =
   "id, aircraft_id, origin_id, destination_id, departs_at, arrives_at, status, version";
 
@@ -164,7 +183,7 @@ export function createFlightsRouter(db: Database, server: Server): Router {
   const subscribers = new Set<Response>();
 
   const notify = () => {
-    for (const subscriber of subscribers) subscriber.write("data: refresh\n\n");
+    notifySubscribers(subscribers);
   };
 
   router.get("/events", (_request, response) => {
