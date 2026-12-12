@@ -64,17 +64,44 @@ export function FlightBoard() {
 
     useEffect(() => {
         void refreshFlights();
-        const polling = window.setInterval(() => void refreshFlights(), 1000);
+        let polling: number | undefined;
         let events: EventSource | undefined;
+
+        const stopPolling = () => {
+            if (polling !== undefined) {
+                window.clearInterval(polling);
+                polling = undefined;
+            }
+        };
+        const startPolling = () => {
+            if (polling === undefined) {
+                polling = window.setInterval(() => void refreshFlights(), 1000);
+            }
+        };
+
         try {
+            if (typeof EventSource === 'undefined') {
+                startPolling();
+                return () => {
+                    stopPolling();
+                    events?.close();
+                };
+            }
             events = new EventSource('/api/flights/events');
             events.onmessage = () => void refreshFlights();
-            events.onerror = () => void refreshFlights();
+            events.onopen = () => {
+                stopPolling();
+                void refreshFlights();
+            };
+            events.onerror = () => {
+                void refreshFlights();
+                startPolling();
+            };
         } catch {
-            // Polling remains the fallback.
+            startPolling();
         }
         return () => {
-            window.clearInterval(polling);
+            stopPolling();
             events?.close();
         };
     }, []);

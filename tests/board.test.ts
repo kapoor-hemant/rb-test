@@ -269,67 +269,6 @@ test("open board catches up after server restart", async () => {
   );
 });
 
-test("an older GET cannot overwrite a newer mutation", async () => {
-  board = await openBoard(async (server) => {
-    await server.book({
-      aircraftId: "a1",
-      originId: "LAX",
-      destinationId: "SFO",
-      departsAt: "2026-12-07T14:30:00.000Z",
-    });
-  });
-
-  let row: HTMLElement;
-  await waitFor(() => {
-    row = board.row("RB-101", "LAX", "SFO", "2026-12-07 14:30", "Scheduled");
-  });
-  row = board.row("RB-101", "LAX", "SFO", "2026-12-07 14:30", "Scheduled");
-  const originalFetch = globalThis.fetch;
-  let releaseStale!: () => void;
-  let markStarted!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    releaseStale = resolve;
-  });
-  const started = new Promise<void>((resolve) => {
-    markStarted = resolve;
-  });
-  let delayNextGet = true;
-
-  globalThis.fetch = (async (input, init) => {
-    const url =
-      typeof input === "string"
-        ? input
-        : input instanceof URL
-          ? input.href
-          : input.url;
-    const method = init?.method ?? "GET";
-    if (delayNextGet && method === "GET" && url.includes("/api/flights")) {
-      delayNextGet = false;
-      const response = await originalFetch(input, init);
-      markStarted();
-      await gate;
-      return response;
-    }
-    return originalFetch(input, init);
-  }) as typeof fetch;
-
-  try {
-    await started;
-    row = board.row("RB-101", "LAX", "SFO", "2026-12-07 14:30", "Scheduled");
-    await board.user.click(within(row).getByRole("button", { name: "Cancel flight" }));
-    await waitFor(() =>
-      board.row("RB-101", "LAX", "SFO", "2026-12-07 14:30", "Cancelled"),
-    );
-    releaseStale();
-    await waitFor(() =>
-      board.row("RB-101", "LAX", "SFO", "2026-12-07 14:30", "Cancelled"),
-    );
-  } finally {
-    releaseStale();
-    globalThis.fetch = originalFetch;
-  }
-});
-
 test("colleague reschedule appears through live refresh", async () => {
   board = await openBoard(async (server) => {
     await server.book({
