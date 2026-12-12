@@ -1,21 +1,334 @@
 // YOUR CODE: the dispatch board.
-import { useState } from 'react';
-import { airports } from '../shared/fleet.ts';
+import { useEffect, useRef, useState } from 'react';
+import { aircraft, airports } from '../shared/fleet.ts';
 import { AirportMap } from './AirportMap.tsx';
+import type { ErrorBody, Flight } from '../shared/types.ts';
+import { request } from './flightsApi.ts';
+import {
+    datetimeLocalAsUtc,
+    isErrorBody,
+    isFlight,
+    mergeFlight,
+} from './flightBoardUtils.ts';
+import { FlightTable, type EditingFlight } from './FlightTable.tsx';
 
 export function FlightBoard() {
     const [selectedAirportId, setSelectedAirportId] = useState<string | null>(null);
+    const [flights, setFlights] = useState<Flight[]>([]);
+    const [problem, setProblem] = useState('');
+    const [aircraftId, setAircraftId] = useState(aircraft[0].id);
+    const [originId, setOriginId] = useState(airports[0].id);
+    const [destinationId, setDestinationId] = useState(airports[1].id);
+    const [departure, setDeparture] = useState('');
+    const [bookingPending, setBookingPending] = useState(false);
+    const keyRef = useRef<string | null>(null);
+    const keyBodyRef = useRef<string | null>(null);
+    const refreshSequenceRef = useRef(0);
+    const mutationRevisionRef = useRef(0);
+    const [editing, setEditing] = useState<EditingFlight | null>(null);
+    const [reschedulePendingIds, setReschedulePendingIds] = useState<Set<string>>(new Set());
+    const [cancelPendingIds, setCancelPendingIds] = useState<Set<string>>(new Set());
+
+    const refreshFlights = async () => {
+        const sequence = ++refreshSequenceRef.current;
+        const mutationRevision = mutationRevisionRef.current;
+        try {
+            const answer = await request('/api/flights');
+            const body = answer.body;
+            if (
+                sequence === refreshSequenceRef.current &&
+                mutationRevision === mutationRevisionRef.current &&
+                answer.status === 200 &&
+                Array.isArray(body)
+            ) {
+                setFlights((current) =>
+                    body.reduce<Flight[]>(
+                        (merged: Flight[], flight: unknown) =>
+                            isFlight(flight) ? mergeFlight(merged, flight) : merged,
+                        current,
+                    ),
+                );
+                setProblem((current) =>
+                    current === 'Could not reach the dispatch server' ? '' : current,
+                );
+            }
+        } catch {
+            if (
+                sequence === refreshSequenceRef.current &&
+                mutationRevision === mutationRevisionRef.current
+            ) {
+                setProblem('Could not reach the dispatch server');
+            }
+        }
+    };
+
+    useEffect(() => {
+        void refreshFlights();
+        let polling: number | undefined;
+        let events: EventSource | undefined;
+
+        const stopPolling = () => {
+            if (polling !== undefined) {
+                window.clearInterval(polling);
+                polling = undefined;
+            }
+        };
+        const startPolling = () => {
+            if (polling === undefined) {
+                polling = window.setInterval(() => void refreshFlights(), 1000);
+            }
+        };
+
+        try {
+            if (typeof EventSource === 'undefined') {
+                startPolling();
+                return () => {
+                    stopPolling();
+                    events?.close();
+                };
+            }
+            events = new EventSource('/api/flights/events');
+            events.onmessage = () => void refreshFlights();
+            events.onopen = () => {
+                stopPolling();
+                void refreshFlights();
+            };
+            events.onerror = () => {
+                if (polling === undefined) {
+                    void refreshFlights();
+                    startPolling();
+                }
+            };
+        } catch {
+            startPolling();
+        }
+        return () => {
+            stopPolling();
+            events?.close();
+        };
+    }, []);
+
+    const visibleFlights = selectedAirportId
+        ? flights.filter((flight) =>
+            flight.originId === selectedAirportId ||
+            flight.destinationId === selectedAirportId,
+        )
+        : flights;
+
+    const showError = (body: ErrorBody) => {
+        mutationRevisionRef.current += 1;
+        const flight = body.error.flight;
+        if (flight) {
+            setFlights((current) => mergeFlight(current, flight));
+        }
+        setProblem(body.error.message);
+    };
+
+    const bookFlight = async (event: React.FormEvent<HTMLFormElement>) => {
+        event.preventDefault();
+        if (bookingPending) return;
+
+        const departsAt = datetimeLocalAsUtc(departure);
+        if (!departsAt) {
+            setProblem('Enter a valid departure in UTC');
+            return;
+        }
+
+        const body = { aircraftId, originId, destinationId, departsAt };
+        const bodyKey = JSON.stringify(body);
+        if (keyBodyRef.current !== bodyKey) {
+            keyRef.current = crypto.randomUUID();
+            keyBodyRef.current = bodyKey;
+        } else if (!keyRef.current) {
+            keyRef.current = crypto.randomUUID();
+        }
+
+        setBookingPending(true);
+        try {
+            const answer = await request('/api/flights', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Idempotency-Key': keyRef.current!,
+                },
+                body: JSON.stringify(body),
+            });
+            const returnedFlight = answer.body;
+            if (answer.status === 201 && isFlight(returnedFlight)) {
+                mutationRevisionRef.current += 1;
+                setFlights((current) => mergeFlight(current, returnedFlight));
+                setProblem('');
+                setDeparture('');
+                keyRef.current = null;
+                keyBodyRef.current = null;
+            } else if (!Array.isArray(answer.body) && isErrorBody(answer.body)) {
+                showError(answer.body);
+            } else {
+                setProblem('The booking could not be completed');
+            }
+        } catch (error) {
+            setProblem(error instanceof Error ? error.message : 'Could not reach the dispatch server');
+        } finally {
+            setBookingPending(false);
+        }
+    };
+
+    const reschedule = async (flight: Flight) => {
+        if (!editing || editing.id !== flight.id) {
+            setProblem('Select a flight to reschedule');
+            return;
+        }
+        if (!editing.newDeparture) {
+            setProblem('Enter a valid new departure in UTC');
+            return;
+        }
+        const departsAt = datetimeLocalAsUtc(editing.newDeparture);
+        if (!departsAt) {
+            setProblem('Enter a valid new departure in UTC');
+            return;
+        }
+        if (reschedulePendingIds.has(flight.id)) return;
+        setReschedulePendingIds((current) => new Set(current).add(flight.id));
+        try {
+            const answer = await request(`/api/flights/${flight.id}`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ version: editing.version, departsAt }),
+            });
+            const returnedFlight = answer.body;
+            if (answer.status === 200 && isFlight(returnedFlight)) {
+                mutationRevisionRef.current += 1;
+                setFlights((current) => mergeFlight(current, returnedFlight));
+                setProblem('');
+                setEditing(null);
+            } else if (!Array.isArray(answer.body) && isErrorBody(answer.body)) {
+                showError(answer.body);
+                if (answer.body.error.code === 'stale_version') {
+                    setEditing(null);
+                }
+            } else {
+                setProblem('The reschedule could not be completed');
+            }
+        } catch (error) {
+            setProblem(error instanceof Error ? error.message : 'Could not reach the dispatch server');
+        } finally {
+            setReschedulePendingIds((current) => {
+                const next = new Set(current);
+                next.delete(flight.id);
+                return next;
+            });
+        }
+    };
+
+    const cancelFlight = async (flight: Flight) => {
+        if (cancelPendingIds.has(flight.id)) return;
+        setCancelPendingIds((current) => new Set(current).add(flight.id));
+        try {
+            const answer = await request(`/api/flights/${flight.id}`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ version: flight.version, status: 'cancelled' }),
+            });
+            const returnedFlight = answer.body;
+            if (answer.status === 200 && isFlight(returnedFlight)) {
+                mutationRevisionRef.current += 1;
+                setFlights((current) => mergeFlight(current, returnedFlight));
+                setProblem('');
+            } else if (!Array.isArray(answer.body) && isErrorBody(answer.body)) {
+                showError(answer.body);
+            } else {
+                setProblem('The flight could not be cancelled');
+            }
+        } catch (error) {
+            setProblem(error instanceof Error ? error.message : 'Could not reach the dispatch server');
+        } finally {
+            setCancelPendingIds((current) => {
+                const next = new Set(current);
+                next.delete(flight.id);
+                return next;
+            });
+        }
+    };
 
     return (
         <main className="board">
             <h1>Ribbit Dispatch Board</h1>
+            <p className="utc-context">All times UTC</p>
             <AirportMap
                 airports={airports}
-                flights={[]}
+                flights={visibleFlights}
                 selectedAirportId={selectedAirportId}
                 onSelectAirport={setSelectedAirportId}
             />
-            <section>The flights go here.</section>
+            <section>
+                {problem ? <div role="alert">{problem}</div> : null}
+                <form aria-label="Book a flight" onSubmit={bookFlight}>
+                    <fieldset className="booking-fields" disabled={bookingPending}>
+                        <label>
+                            Aircraft
+                            <select
+                                value={aircraftId}
+                                onChange={(event) => setAircraftId(event.target.value)}
+                            >
+                                {aircraft.map((item) =>
+                                    <option key={item.id} value={item.id}>{item.registration}</option>,
+                                )}
+                            </select>
+                        </label>
+                        <label>
+                            From
+                            <select
+                                value={originId}
+                                onChange={(event) => setOriginId(event.target.value)}
+                            >
+                                {airports.map((airport) =>
+                                    <option key={airport.id} value={airport.id}>{airport.id}</option>,
+                                )}
+                            </select>
+                        </label>
+                        <label>
+                            To
+                            <select
+                                value={destinationId}
+                                onChange={(event) => setDestinationId(event.target.value)}
+                            >
+                                {airports.map((airport) =>
+                                    <option key={airport.id} value={airport.id}>{airport.id}</option>,
+                                )}
+                            </select>
+                        </label>
+                        <label>
+                            Departure (UTC)
+                            <input
+                                type="datetime-local"
+                                value={departure}
+                                onChange={(event) => setDeparture(event.target.value)}
+                            />
+                        </label>
+                    </fieldset>
+                    <button type="submit" disabled={bookingPending}>Book</button>
+                </form>
+                <FlightTable
+                    flights={visibleFlights}
+                    editing={editing}
+                    reschedulePendingIds={reschedulePendingIds}
+                    cancelPendingIds={cancelPendingIds}
+                    onStartEditing={(flight) =>
+                        setEditing({
+                            id: flight.id,
+                            version: flight.version,
+                            newDeparture: flight.departsAt.slice(0, 16),
+                        })
+                    }
+                    onEditingDepartureChange={(value) =>
+                        setEditing((current) =>
+                            current ? { ...current, newDeparture: value } : null,
+                        )
+                    }
+                    onSave={(flight) => void reschedule(flight)}
+                    onCancel={(flight) => void cancelFlight(flight)}
+                />
+            </section>
         </main>
     );
 }
