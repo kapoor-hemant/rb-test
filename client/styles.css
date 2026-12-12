@@ -8,7 +8,6 @@
   --color-primary-hover: #0d4a82;
   --color-danger: #b42318;
   --color-danger-bg: #fff1f0;
-  --color-success-bg: #edf8f1;
   --spacing-1: 4px;
   --spacing-2: 8px;
   --spacing-3: 12px;
@@ -169,6 +168,45 @@ input:focus-visible {
 td button + button,
 td button + label {
   margin-left: var(--spacing-2);
+}
+
+.flight-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--spacing-2);
+  min-width: 260px;
+}
+
+.flight-actions button,
+.flight-actions label,
+td button + button,
+td button + label {
+  margin-left: 0;
+}
+
+.status {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 2px 8px;
+  border: 1px solid;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+}
+
+.status-scheduled {
+  border-color: #86b7a0;
+  background: #edf8f1;
+  color: #146c43;
+}
+
+.status-cancelled {
+  border-color: #dfaaa4;
+  background: var(--color-danger-bg);
+  color: #8f1d14;
 }
 
 table {

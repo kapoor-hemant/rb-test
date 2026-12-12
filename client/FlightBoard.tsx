@@ -6,30 +6,63 @@ import type { ErrorBody, Flight } from '../shared/types.ts';
 
 interface HttpAnswer {
     status: number;
-    body: Flight | Flight[] | ErrorBody;
+    body: unknown;
 }
 
 async function request(
     path: string,
     init?: RequestInit,
 ): Promise<HttpAnswer> {
-    const response = await fetch(path, init);
-    const body = await response.json();
-    return { status: response.status, body };
+    try {
+        const response = await fetch(path, init);
+        let body: unknown = null;
+        const contentType = response.headers.get('content-type') ?? '';
+        if (contentType.includes('application/json')) {
+            try {
+                body = await response.json();
+            } catch {
+                body = null;
+            }
+        } else {
+            try {
+                body = await response.text();
+            } catch {
+                body = null;
+            }
+        }
+        return { status: response.status, body };
+    } catch {
+        throw new Error('Could not reach the dispatch server');
+    }
 }
 
-function isErrorBody(body: HttpAnswer['body']): body is ErrorBody {
-    return 'error' in body;
+function isErrorBody(body: unknown): body is ErrorBody {
+    if (!body || typeof body !== 'object') return false;
+    const candidate = body as Partial<ErrorBody>;
+    return !!candidate.error &&
+        typeof candidate.error === 'object' &&
+        typeof candidate.error.code === 'string' &&
+        typeof candidate.error.message === 'string';
 }
 
-function isFlight(body: HttpAnswer['body']): body is Flight {
-    return !Array.isArray(body) &&
-        !isErrorBody(body) &&
-        typeof body.id === 'string';
+function isFlight(body: unknown): body is Flight {
+    if (!body || typeof body !== 'object' || Array.isArray(body) || isErrorBody(body))
+        return false;
+    const flight = body as Partial<Flight>;
+    return typeof flight.id === 'string' &&
+        typeof flight.aircraftId === 'string' &&
+        typeof flight.originId === 'string' &&
+        typeof flight.destinationId === 'string' &&
+        typeof flight.departsAt === 'string' &&
+        typeof flight.arrivesAt === 'string' &&
+        (flight.status === 'scheduled' || flight.status === 'cancelled') &&
+        typeof flight.version === 'number';
 }
 
-function mergeFlight(flights: Flight[], flight: Flight): Flight[] {
-    const found = flights.some((item) => item.id === flight.id);
+export function mergeFlight(flights: Flight[], flight: Flight): Flight[] {
+    const current = flights.find((item) => item.id === flight.id);
+    if (current && flight.version < current.version) return flights;
+    const found = current !== undefined;
     return [...(found ? flights.map((item) => item.id === flight.id ? flight : item) : [...flights, flight])]
         .sort((left, right) =>
             left.departsAt.localeCompare(right.departsAt) ||
@@ -81,19 +114,28 @@ export function FlightBoard() {
     const [editingId, setEditingId] = useState<string | null>(null);
     const [editingVersion, setEditingVersion] = useState<number | null>(null);
     const [newDeparture, setNewDeparture] = useState('');
+    const [reschedulePendingIds, setReschedulePendingIds] = useState<Set<string>>(new Set());
+    const [cancelPendingIds, setCancelPendingIds] = useState<Set<string>>(new Set());
 
     const refreshFlights = async () => {
         const sequence = ++refreshSequenceRef.current;
         const mutationRevision = mutationRevisionRef.current;
         try {
             const answer = await request('/api/flights');
+            const body = answer.body;
             if (
                 sequence === refreshSequenceRef.current &&
                 mutationRevision === mutationRevisionRef.current &&
                 answer.status === 200 &&
-                Array.isArray(answer.body)
+                Array.isArray(body)
             ) {
-                setFlights(answer.body);
+                setFlights((current) =>
+                    body.reduce<Flight[]>(
+                        (merged: Flight[], flight: unknown) =>
+                            isFlight(flight) ? mergeFlight(merged, flight) : merged,
+                        current,
+                    ),
+                );
                 setProblem((current) =>
                     current === 'Could not reach the dispatch server' ? '' : current,
                 );
@@ -183,8 +225,8 @@ export function FlightBoard() {
             } else {
                 setProblem('The booking could not be completed');
             }
-        } catch {
-            setProblem('Could not reach the dispatch server');
+        } catch (error) {
+            setProblem(error instanceof Error ? error.message : 'Could not reach the dispatch server');
         } finally {
             setBookingPending(false);
         }
@@ -200,6 +242,8 @@ export function FlightBoard() {
             setProblem('Enter a valid new departure in UTC');
             return;
         }
+        if (reschedulePendingIds.has(flight.id)) return;
+        setReschedulePendingIds((current) => new Set(current).add(flight.id));
         try {
             const answer = await request(`/api/flights/${flight.id}`, {
                 method: 'PATCH',
@@ -224,12 +268,20 @@ export function FlightBoard() {
             } else {
                 setProblem('The reschedule could not be completed');
             }
-        } catch {
-            setProblem('Could not reach the dispatch server');
+        } catch (error) {
+            setProblem(error instanceof Error ? error.message : 'Could not reach the dispatch server');
+        } finally {
+            setReschedulePendingIds((current) => {
+                const next = new Set(current);
+                next.delete(flight.id);
+                return next;
+            });
         }
     };
 
     const cancelFlight = async (flight: Flight) => {
+        if (cancelPendingIds.has(flight.id)) return;
+        setCancelPendingIds((current) => new Set(current).add(flight.id));
         try {
             const answer = await request(`/api/flights/${flight.id}`, {
                 method: 'PATCH',
@@ -246,8 +298,14 @@ export function FlightBoard() {
             } else {
                 setProblem('The flight could not be cancelled');
             }
-        } catch {
-            setProblem('Could not reach the dispatch server');
+        } catch (error) {
+            setProblem(error instanceof Error ? error.message : 'Could not reach the dispatch server');
+        } finally {
+            setCancelPendingIds((current) => {
+                const next = new Set(current);
+                next.delete(flight.id);
+                return next;
+            });
         }
     };
 
@@ -329,12 +387,18 @@ export function FlightBoard() {
                                     <td>{flight.originId}</td>
                                     <td>{flight.destinationId}</td>
                                     <td>{utcDeparture(flight.departsAt)}</td>
-                                    <td>{flight.status === 'scheduled' ? 'Scheduled' : 'Cancelled'}</td>
                                     <td>
+                                        <span className={`status status-${flight.status}`}>
+                                            {flight.status === 'scheduled' ? 'Scheduled' : 'Cancelled'}
+                                        </span>
+                                    </td>
+                                    <td>
+                                        <div className="flight-actions">
                                         {flight.status === 'scheduled' ? (
                                             <>
                                                 <button
                                                     type="button"
+                                                    disabled={reschedulePendingIds.has(flight.id)}
                                                     onClick={() => {
                                                         setEditingId(flight.id);
                                                         setEditingVersion(flight.version);
@@ -343,8 +407,12 @@ export function FlightBoard() {
                                                 >
                                                     Reschedule
                                                 </button>
-                                                <button type="button" onClick={() => void cancelFlight(flight)}>
-                                                    Cancel flight
+                                                <button
+                                                    type="button"
+                                                    disabled={cancelPendingIds.has(flight.id)}
+                                                    onClick={() => void cancelFlight(flight)}
+                                                >
+                                                    {cancelPendingIds.has(flight.id) ? 'Cancelling...' : 'Cancel flight'}
                                                 </button>
                                                 {editingId === flight.id ? (
                                                     <>
@@ -356,13 +424,18 @@ export function FlightBoard() {
                                                                 onChange={(event) => setNewDeparture(event.target.value)}
                                                             />
                                                         </label>
-                                                        <button type="button" onClick={() => void reschedule(flight)}>
-                                                            Save
+                                                        <button
+                                                            type="button"
+                                                            disabled={reschedulePendingIds.has(flight.id)}
+                                                            onClick={() => void reschedule(flight)}
+                                                        >
+                                                            {reschedulePendingIds.has(flight.id) ? 'Saving...' : 'Save'}
                                                         </button>
                                                     </>
                                                 ) : null}
                                             </>
                                         ) : null}
+                                        </div>
                                     </td>
                                 </tr>
                             );

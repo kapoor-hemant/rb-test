@@ -4,6 +4,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, test } from "vitest";
 import { openBoard, type TestBoard } from "./support/board.tsx";
 import type { Flight } from "../shared/types.ts";
+import { mergeFlight } from "../client/FlightBoard.tsx";
 
 let board: TestBoard;
 afterEach(() => board?.close());
@@ -386,4 +387,83 @@ test("polling refresh works when EventSource is unavailable", async () => {
     () => board.row("RB-104", "JFK", "ORD", "2026-12-09 11:15", "Scheduled"),
     { timeout: 5000 },
   );
+});
+
+test("mergeFlight ignores delayed older versions and accepts reverse order", async () => {
+  const version1: Flight = {
+    id: "flight-1",
+    aircraftId: "a1",
+    originId: "LAX",
+    destinationId: "SFO",
+    departsAt: "2026-12-07T14:30:00.000Z",
+    arrivesAt: "2026-12-07T15:52:00.000Z",
+    status: "scheduled",
+    version: 1,
+  };
+  const version2: Flight = {
+    ...version1,
+    departsAt: "2026-12-07T16:30:00.000Z",
+    arrivesAt: "2026-12-07T17:52:00.000Z",
+    version: 2,
+  };
+
+  let newest = mergeFlight([version1], version2);
+  await Promise.resolve();
+  newest = mergeFlight(newest, version1);
+  expect(newest).toHaveLength(1);
+  expect(newest[0]).toMatchObject({
+    version: 2,
+    status: "scheduled",
+    departsAt: "2026-12-07T16:30:00.000Z",
+  });
+
+  let reverse = mergeFlight([version1], version1);
+  reverse = mergeFlight(reverse, version2);
+  expect(reverse[0]).toMatchObject({
+    version: 2,
+    status: "scheduled",
+    departsAt: "2026-12-07T16:30:00.000Z",
+  });
+
+  const cancelledV3: Flight = { ...version2, status: "cancelled", version: 3 };
+  reverse = mergeFlight(reverse, cancelledV3);
+  expect(reverse[0].status).toBe("cancelled");
+  expect(reverse[0].version).toBe(3);
+});
+
+test("cancel controls disable only for the flight being cancelled", async () => {
+  board = await openBoard(async (server) => {
+    await server.book({
+      aircraftId: "a1",
+      originId: "LAX",
+      destinationId: "SFO",
+      departsAt: "2026-12-07T14:30:00.000Z",
+    });
+    await server.book({
+      aircraftId: "a2",
+      originId: "SEA",
+      destinationId: "DEN",
+      departsAt: "2026-12-08T09:00:00.000Z",
+    });
+  });
+
+  await waitFor(() => {
+    board.row("RB-101", "LAX", "SFO", "2026-12-07 14:30", "Scheduled");
+    board.row("RB-102", "SEA", "DEN", "2026-12-08 09:00", "Scheduled");
+  });
+  const firstRow = board.row("RB-101", "LAX", "SFO", "2026-12-07 14:30", "Scheduled");
+  const secondRow = board.row("RB-102", "SEA", "DEN", "2026-12-08 09:00", "Scheduled");
+  board.loseNextAnswer("PATCH");
+  await board.user.click(within(firstRow).getByRole("button", { name: "Cancel flight" }));
+
+  await waitFor(() => {
+    const cancelling = within(firstRow).getByRole("button", { name: "Cancelling..." }) as HTMLButtonElement;
+    expect(cancelling.disabled).toBe(true);
+  });
+  const secondCancel = within(secondRow).getByRole("button", { name: "Cancel flight" }) as HTMLButtonElement;
+  expect(secondCancel.disabled).toBe(false);
+
+  await waitFor(() => {
+    expect(within(firstRow).getByRole("button", { name: "Cancel flight" })).toBeTruthy();
+  });
 });

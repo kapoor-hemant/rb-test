@@ -218,6 +218,9 @@ export function createFlightsRouter(db: Database, server: Server): Router {
     });
 
     const result = await db.transaction(async (tx) => {
+      // Idempotency lookup comes before scheduling availability: if this key
+      // already created the flight, retrying must return that flight rather
+      // than treating the successful original booking as a new conflict.
       const idempotency = await tx.all<IdempotencyRow>(
         "SELECT request_body, flight_id FROM idempotency_keys WHERE key = ?",
         idempotencyKey,
