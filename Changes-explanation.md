@@ -1,169 +1,306 @@
 # Dispatch Board: Change Explanation
 
-## Scope
+This document explains the meaningful changes in the `hemant/test-rb` branch relative to `main`. It is for implementation review and interview preparation, not an additional list of requirements.
 
-This document explains the implementation and maintainability refactor on `hemant/test-rb`. It does not change `instruction.md` or any provided source file.
+## Repository and runtime artifacts
 
-## Architecture
+### `.gitignore`
 
-### SQLite schema
+**What changed:** `.gitignore` now excludes `data/`, `*.db-wal`, and `*.db-shm`.
 
-**Change:** [server/schema.sql](server/schema.sql) stores flights and permanent idempotency mappings in two tables.
+**Why:** SQLite is runtime state. WAL and SHM files can be recreated by the server, and a local database should not become part of an assessment PR.
 
-**Why:** SQLite survives process termination, and one transaction can create a flight and its idempotency record atomically. This prevents a confirmed booking from losing its retry identity after a crash.
-
-**Alternatives:**
-
-- In-memory maps are simpler but lose all deduplication state after restart.
-- One combined flight/idempotency table would duplicate request data and be harder to keep canonical.
-- Redis or a separate lock service would add infrastructure without helping the supplied assessment.
-
-### Flight API
-
-**Change:** [server/flights.ts](server/flights.ts) validates requests, performs serialized mutations, returns the assessment error codes, and exposes SSE refresh hints.
-
-**Why:** The supplied `Database.transaction()` serializes mutations and provides `BEGIN IMMEDIATE`, so the server can safely re-read current state and apply a change in one decision boundary.
+**Problem addressed:** It prevents the generated database and sidecars from appearing as source-controlled changes.
 
 **Alternatives:**
 
-- SQL-only locking could work for inserts but would scatter conflict/version rules across SQL and application code.
-- Optimistic locking alone would not protect POST simultaneously from a lost idempotency response.
-- A separate service or repository layer would add indirection for a small assessment codebase.
+- Ignoring only `*.db-wal` and `*.db-shm` would leave the main local database possible to commit.
+- Keeping the database in Git would give tests local state and make PR diffs noisy.
+- Using a database outside `data/` would hide files but not remove the repository cleanliness requirement.
 
-### SQL column reuse
+**Selected approach:** Ignore the whole `data/` directory and explicitly ignore SQLite sidecars. The local database remains available for development but is not submitted.
 
-**Change:** [server/flights.ts](server/flights.ts) now defines `FLIGHT_SELECT_COLUMNS` and reuses it in flight queries.
+### `data/dispatch.db`
 
-**Why:** It prevents the same database-to-flight shape from drifting across GET, POST, and PATCH.
+**What changed:** The generated local SQLite database was removed from the branch diff.
 
-**Alternatives:** Repeating the list was straightforward but duplicated a maintainable source of truth. An ORM or query builder would be unnecessary.
+**Why:** It is runtime state, not application source.
 
-### Scheduling helper
-
-**Change:** [server/scheduling.ts](server/scheduling.ts) represents occupancy with half-open intervals.
-
-**Why:** `[departure, arrival + 45 minutes)` makes exactly 45 minutes allowed and 44 minutes conflicting. It also handles conflicts before and after a flight through one overlap condition.
+**Problem addressed:** It prevents committed flights or test state from leaking into an assessment copy.
 
 **Alternatives:**
 
-- Checking only flight-duration overlap would incorrectly ignore turnaround.
-- Maintaining separate before/after conditions would duplicate the same boundary logic.
-- Database triggers would be opaque and make unit testing harder.
+- Replacing it with a seeded database would not meet a fresh-database test setup.
+- Keeping it would create nondeterministic test state.
 
-### Frontend container
+**Selected approach:** Delete it from version control and let schema startup create fresh runtime state.
 
-**Change:** [client/FlightBoard.tsx](client/FlightBoard.tsx) owns page state, network handlers, loading, SSE/polling synchronization, and composition.
+### `plan.md`
 
-**Why:** It is the correct orchestration boundary: presentation components do not decide aircraft availability or call mutations directly.
+**What changed:** The temporary internal implementation plan was removed from the branch.
 
-**Alternatives:** A state-management library would add dependencies and lifecycle complexity for a small board.
+**Why:** It was planning material rather than application source or a long-term assessment deliverable.
 
-### Frontend HTTP wrapper
+**Problem addressed:** Removes internal planning text from the PR changed-file list.
 
-**Change:** [client/flightsApi.ts](client/flightsApi.ts) contains `fetch`, JSON/non-JSON handling, malformed JSON handling, and network-failure translation.
+**Alternative:** Keeping it could preserve planning context, but it would add a second implementation instruction document and duplicate `IMPLEMENTATION-GUIDE.md`.
 
-**Why:** Network parsing is a repeatable HTTP concern, but a generic API framework is not needed.
+---
 
-**Alternatives:** Inline fetch calls were functional but duplicated response parsing and made the page component harder to review.
+## Backend
 
-### Frontend pure utilities
+### `server/schema.sql`
 
-**Change:** [client/flightBoardUtils.ts](client/flightBoardUtils.ts) contains response guards, UTC conversion, departure formatting, and version-aware merging.
+**What changed:** Added restart-safe tables for flights and idempotency keys, with a useful aircraft/departure index.
 
-**Why:** These functions are deterministic and independently testable. Runtime guards prevent malformed JSON from entering flight state.
+**Why:** The assessment requires crash recovery, repeated booking safety, and persistent optimistic versions.
 
-**Alternatives:** Keeping guards in the component was faster but coupled validation to React and made unit tests circular. A general-purpose collection/validation framework would be excessive.
+**Problem addressed:** The database stores both application state and durable key-to-flight mapping.
 
-### Version-aware merge
+**Alternatives:**
 
-**Change:** `mergeFlight()` adds missing flights, ignores older incoming versions, accepts equal/newer versions, and sorts by departure plus ID.
+- Memory-only state would fail restart tests.
+- A combined table could store idempotency fields but would make two concerns less clear.
+- Triggers or event sourcing would add no required correctness benefit for this small assessment.
 
-**Why:** Polling, SSE, stale responses, and mutation responses can arrive out of order. The server version is a small causal marker that prevents stale UI state.
+**Selected approach:** Two small tables and an index preserve the core guarantees without infrastructure complexity.
 
-**Alternatives:** A last-response-wins merge was simpler but could regress the displayed status/departure. Sequence numbers from transport would not match the server version and would add no additional correctness guarantee.
+### `server/scheduling.ts`
 
-### Flight table
+**What changed:** Added a small scheduling-domain helper using half-open aircraft occupancy intervals.
 
-**Change:** [client/FlightTable.tsx](client/FlightTable.tsx) owns table/row presentation and action controls.
+**Why:** One flight occupies `[departure, arrival + 45 minutes)`.
 
-**Why:** Page state stays in `FlightBoard.tsx`, while the table receives typed data and callbacks.
+**Problem addressed:** It validates conflicts before and after existing flights and makes exactly 45 minutes allowed.
 
-**Alternatives:** A generic table framework would add abstractions not justified by one fixed assessment table.
+**Alternatives:**
 
-### Editing state
+- Separate before/after checks duplicate overlap logic.
+- Checking only route duration ignores turnaround.
+- SQL-only overlap queries would be less direct to unit-test and review.
 
-**Change:** Reschedule editing is one `EditingFlight | null` object containing ID, captured version, and new departure.
+**Selected approach:** Standard interval overlap is concise:
 
-**Why:** The three fields represented one operation and could become inconsistent if cleared separately.
+`candidateStart < existingEnd && existingStart < candidateEnd`
 
-**Alternatives:** A reducer or state-management library is unnecessary for one row editor.
+It is reused for POST and PATCH and excludes cancelled flights plus the flight being rescheduled.
 
-### Pending mutations
+### `server/flights.ts`
 
-**Change:** Separate reschedule and cancellation sets provide per-flight pending state. The table derives one mutual-exclusion condition for both controls.
+**What changed:** Added the complete Express API, validation, transaction boundaries, idempotency handling, optimistic concurrency, GET ordering, and SSE notifications.
 
-**Why:** Prevent duplicate submissions without blocking unrelated flights.
+**Why:** The supplied database abstraction already provides transaction serialization, so the implementation does not need a lock service or a second database connection.
 
-**Alternatives:** A global lock was simpler but degraded other rows. A single pending action map could be more compact, but separate sets make the two operations easier to preserve in the existing code.
+**Problem addressed:** It enforces the required API behavior under concurrent requests and crashes.
 
-### UTC handling
+**Key decisions:**
 
-**Change:** `datetimeLocalAsUtc()` interprets `datetime-local` components with `Date.UTC()` and validates calendar components.
+- Idempotency lookup happens before scheduling availability. Otherwise a retry of an existing successful booking could appear to conflict with the flight created by that same request.
+- Flight insert and idempotency insert are in the same transaction.
+- A refused booking does not insert or consume its key.
+- PATCH compares version inside the serialized transaction.
+- The error order follows `instruction.md`: invalid, not found, stale, cancelled, busy.
+- Cancelled flights remain stored but are excluded from scheduling.
+- A repeated column list is represented by `FLIGHT_SELECT_COLUMNS` for consistent row mapping.
+- SSE is notified only after mutation transaction success.
 
-**Why:** Browser-local parsing would silently convert a UTC-labelled value according to the machine timezone.
+**Alternatives:**
 
-**Alternatives:** `new Date(value).toISOString()` is shorter but timezone-dependent. Sending the raw input would violate the API ISO contract.
+- Memory-only deduplication would lose retry state on restart.
+- Checking schedule first for a repeated key could incorrectly return an aircraft-busy response.
+- Patching without a transaction could overwrite concurrent changes.
+- Repositories or services would create extra abstraction for a small codebase.
 
-### Live updates
+**Trade-off:** [server/flights.ts](server/flights.ts) is larger than a minimal CRUD route file because it owns validation and the assessment's state-dependent error precedence. That is appropriate; it stays a route module rather than gaining a repository or service layer.
 
-**Change:** SSE notifications trigger authoritative GET refreshes, while 1-second polling remains the fallback and GET remains the source of truth.
+---
 
-**Why:** SSE improves update latency, but it is not a durable event log or missed-event replay system.
+## Frontend
 
-**Alternatives:** WebSockets would support bidirectional communication but add protocol/state complexity. SSE is small and the existing proxy forwards it.
+### `client/FlightBoard.tsx`
 
-### Styling
+**What changed:** The original placeholder became the page-level container for loading, polling/SSE, booking, rescheduling, cancellation, filtering, alerts, editing, and per-flight pending states.
 
-**Change:** [client/styles.css](client/styles.css) uses restrained CSS custom properties, responsive layout, status labels, action wrapping, and visible focus.
+**Why:** React state and mutation orchestration belong together at the page/container boundary.
 
-**Why:** It improves scanability and keyboard use without adding a UI framework or behavior.
+**Problem addressed:** It coordinates server-authoritative data with the form and table without moving API or database logic into the map or row component.
 
-**Alternatives:** A component library would introduce dependencies and classes unrelated to the assessment. Inline styles would make state and layout harder to maintain.
+**Meaningful implementation details:**
+
+- One booking key remains stable for an unchanged logical retry.
+- The key changes when the booking body changes.
+- A lost booking answer remains retryable.
+- Reschedule captures the original displayed version.
+- Cancellation and rescheduling use separate per-flight pending sets, and the table derives one mutual-exclusion state.
+- `refreshSequenceRef` prevents older GET completions from being applied after newer refreshes.
+- `mutationRevisionRef` prevents stale GET results from overwriting newer mutation responses.
+- The effect performs one initial GET.
+- SSE is the notification mechanism; GET is authoritative.
+- While SSE is healthy, periodic polling is stopped.
+- On SSE error, it refreshes once and starts a one-second fallback.
+- On SSE open, it refreshes once and stops fallback polling.
+- Missing or failed EventSource construction starts polling.
+- Unmount closes SSE and clears polling.
+
+**Alternatives:**
+
+- Global mutation locks would simplify UI code but block unrelated rows.
+- A state-management library would be disproportionate for this one board.
+- Using SSE payloads as flight state would be unsafe because notifications are hints rather than durable event history.
+- Polling continuously even with healthy SSE would add avoidable traffic.
+
+**Selected approach:** Keep the existing minimal React state and preserve sequence/revision guards; combine only clearly one-operation editing state.
+
+### `client/FlightTable.tsx`
+
+**What changed:** Added a small presentation component for the table and row controls.
+
+**Why:** The table was the largest amount of presentation markup in `FlightBoard.tsx`.
+
+**Problem addressed:** It separates row rendering and accessible controls from page orchestration.
+
+**Trade-off:** It receives explicit data, editing state, pending sets, and callbacks. This is slightly more props than a monolithic component, but the dependencies are visible and no generic table framework is introduced.
+
+### `client/flightBoardUtils.ts`
+
+**What changed:** Extracted pure guards, UTC conversion, departure formatting, and version-aware merging.
+
+**Why:** These functions are deterministic and can be unit-tested without React or network setup.
+
+**Problem addressed:** It prevents malformed API data from entering state and prevents older async responses from replacing newer flight versions.
+
+**Runtime validation:**
+
+- Flight IDs and route fields are required.
+- Dates are canonical UTC ISO values.
+- Status is scheduled or cancelled.
+- Version is a positive safe integer.
+- Error bodies use a supported code and valid message.
+- A nested `error.flight` is validated before it is accepted.
+
+**Alternatives:** Inline guards were less reusable and tied to the component. A validation library would be unnecessary for this small response shape.
+
+### `client/flightsApi.ts`
+
+**What changed:** Added a small HTTP wrapper for `fetch`, JSON parsing, text/non-JSON handling, and network-failure translation.
+
+**Why:** Response parsing and network failure handling should not live in every React handler.
+
+**Problem addressed:** Malformed or primitive JSON does not bypass UI guards or appear as a successful flight.
+
+**Alternatives:** Repeated fetch blocks were smaller initially but duplicated parsing and made malformed-response behavior inconsistent.
+
+### `client/styles.css`
+
+**What changed:** Replaced the basic template CSS with custom-property-based dashboard styling, responsive layout, visible focus, status labels, action wrapping, and table overflow.
+
+**Why:** The board must remain usable on desktop and narrow screens while preserving the restrained functional appearance.
+
+**Problem addressed:** It improves scanability and keyboard interaction without changing content or accessible names.
+
+**Alternatives:** A CSS framework would add dependencies and classes. Inline styles would be less maintainable. The selected change remains plain CSS with only local custom properties.
+
+---
 
 ## Tests
 
-### API tests
+### `tests/api.test.ts`
 
-**Change:** [tests/api.test.ts](tests/api.test.ts) covers concurrency, idempotency, restart/crash behavior, validation, scheduling boundaries, and optimistic concurrency.
+**What changed:** Expanded public smoke coverage into focused API regression coverage.
 
-**Why:** These tests exercise the real process and SQLite database rather than mocked route internals.
+**Problems protected:**
 
-### Board tests
+- Exact turnaround boundaries.
+- Concurrent booking and exact success counts.
+- Persistent idempotency and key reuse.
+- Crashes and restart behavior.
+- Validation and malformed payload precedence.
+- Stale/cancelled/busy PATCH behavior.
+- Cancelled flights not occupying aircraft.
+- Mixed scheduling updates leave no overlaps.
+- Refused keys remain reusable.
+- Refused PATCHes leave state and versions unchanged.
 
-**Change:** [tests/board.test.ts](tests/board.test.ts) exercises actual React interactions, lost answers, stale updates, filtering, Part C refresh behavior, and per-flight pending controls.
+**Trade-off:** The crash test uses real process SIGKILL and restart rather than mocking SQLite or route functions. It is slower, but it proves the supplied process behavior.
 
-**Why:** Hidden tests use roles and labels, so screen-reader-oriented testing protects the same contract.
+### `tests/board.test.ts`
 
-### Pure utility tests
+**What changed:** Added accessible, interaction, stale-response, retry, timezone, filtering, sorting, pending-action, and live-update integration coverage.
 
-**Change:** [tests/flightBoardUtils.test.ts](tests/flightBoardUtils.test.ts) directly tests UTC, merge, and response guards.
+**Problems protected:**
 
-**Why:** Pure tests are fast and pinpoint utility defects without starting a server.
+- Required role and label names.
+- Booking and lost-answer retry.
+- Refused booking form retention.
+- UTC display and submission.
+- Stale reschedule/cancel reconciliation.
+- Airport filtering.
+- Sorting and immediate local updates.
+- Per-flight reschedule/cancel pending states.
+- Colleague updates and restart catch-up where covered.
 
-### Fixture reuse
+**Trade-off:** Board tests use the real server and proxy plus jsdom rather than a mocked fetch implementation. This is slower than isolated component tests but better exercises the actual API/UI boundary.
 
-**Change:** [tests/fixtures.ts](tests/fixtures.ts) provides a canonical valid flight and request factory.
+### `tests/fixtures.ts`
 
-**Why:** It reduces only genuine repeated API setup.
+**What changed:** Added a canonical valid `FlightRequest` and small override factory.
 
-## Interview Defenses
+**Why:** It reduces repeated setup for genuine API and board fixture data.
 
-- Transactions serialize mutations and prevent lost concurrent updates.
-- Idempotency keys are persistent and atomic with booking creation.
-- The occupancy interval is the exact 45-minute rule.
-- Versions are checked inside PATCH transactions.
-- UTC conversion is explicit.
-- The board never decides aircraft availability.
-- The server is authoritative for real-time state.
-- Polling makes missed SSE events recoverable.
-- The refactor removed implementation details from `FlightBoard.tsx` without changing contracts.
+**Alternatives:** A broad test factory framework would duplicate setup patterns and hide the request values. The single fixture is small and explicit.
+
+### `tests/flightBoardUtils.test.ts`
+
+**What changed:** Added focused unit tests for UTC conversion, invalid dates, response guards, and version-aware merging.
+
+**Why:** Pure utility behavior can be tested without starting the React board or Express process.
+
+**Trade-off:** It complements, rather than replaces, the API and board integration tests.
+
+### `tests/liveUpdates.test.tsx`
+
+**What changed:** Added fake-EventSource lifecycle tests and a deterministic delayed-GET stale-response test.
+
+**Coverage:**
+
+- Initial GET.
+- SSE open refresh and no polling.
+- SSE message refresh.
+- Repeated SSE errors starting one fallback interval.
+- SSE open stopping fallback polling.
+- Missing EventSource starting polling.
+- Unmount closing SSE and clearing polling.
+- A delayed older GET not overwriting a newer mutation.
+
+**Why:** Timers and EventSource lifecycle behavior are easier to prove with a fake EventSource than with real wall-clock timing.
+
+**Alternatives:** A real browser/E2E test would add more setup and still need timing control. The fake lifecycle test proves resource and trigger behavior while existing board integration tests exercise real server polling.
+
+**Limitation:** Fake EventSource tests do not prove real network delivery timing. They complement the real board colleague/restart tests rather than replacing them.
+
+---
+
+## Documentation
+
+### `IMPLEMENTATION-GUIDE.md`
+
+**What changed:** Expanded into a sequential repository orientation, backend, frontend, live-update, verification, and acceptance-guide for a new developer or agent.
+
+**Why:** The implementation is easier to reconstruct and defend when each phase names the files, gates, commands, and outcomes.
+
+### `Changes-explanation.md`
+
+**What changed:** Expanded to explain meaningful diff categories, alternatives, trade-offs, and interview defenses.
+
+**Why:** It separates implementation choices from line-by-line code review and explains why the approach fits a three-hour assessment.
+
+## Interview summary
+
+- SQLite plus serialized transactions is the correctness boundary for concurrency and crash recovery.
+- Idempotency is persisted and atomic with booking creation.
+- The occupancy interval is the exact scheduling rule.
+- Optimistic versions are checked inside the transaction.
+- UTC conversion is explicit and independent of browser timezone.
+- React state is local to visible dispatch operations, with the server authoritative.
+- SSE is a notification hint; GET and polling provide authoritative or fallback state.
+- Frontend modules separate presentation, page orchestration, HTTP handling, and pure utilities.
