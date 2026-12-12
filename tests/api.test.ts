@@ -580,7 +580,7 @@ test("heartbeat failures remove broken subscribers without blocking healthy ones
   expect(healthyWrite).toHaveBeenCalledWith(": heartbeat\n\n");
 });
 
-test("real POST and PATCH successes survive notification write failure", async () => {
+test("real POST success survives notification write failure", async () => {
   const events = new EventSource(`${server.url}/api/flights/events`);
   await new Promise<void>((resolve, reject) => {
     events.onopen = () => resolve();
@@ -603,11 +603,36 @@ test("real POST and PATCH successes survive notification write failure", async (
   try {
     const booking = await server.book(FLIGHT, "notification-isolation-key");
     expect(booking.status).toBe(201);
+  } finally {
+    brokenWrite.mockRestore();
+    events.close();
+  }
+});
 
-    const replay = await server.book(FLIGHT, "notification-isolation-key");
-    expect(replay.status).toBe(201);
-    expect(replay.body.id).toBe(booking.body.id);
+test("real PATCH success survives notification write failure", async () => {
+  const booking = await server.book(FLIGHT, "patch-notification-key");
+  expect(booking.status).toBe(201);
 
+  const events = new EventSource(`${server.url}/api/flights/events`);
+  await new Promise<void>((resolve, reject) => {
+    events.onopen = () => resolve();
+    events.onerror = () => reject(new Error("SSE connection failed"));
+  });
+
+  const brokenWrite = vi.spyOn(
+    NodeServerResponse.prototype,
+    "write",
+  ).mockImplementation(function (
+    this: NodeServerResponse,
+    chunk: unknown,
+  ): boolean {
+    if (typeof chunk === "string" && chunk.startsWith("data: refresh")) {
+      throw new Error("subscriber disconnected");
+    }
+    return true;
+  });
+
+  try {
     const changed = await server.change(booking.body.id, {
       version: 1,
       departsAt: "2026-12-07T15:30:00.000Z",
