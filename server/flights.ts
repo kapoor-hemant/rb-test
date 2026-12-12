@@ -28,6 +28,9 @@ interface IdempotencyRow {
   flight_id: string;
 }
 
+const FLIGHT_SELECT_COLUMNS =
+  "id, aircraft_id, origin_id, destination_id, departs_at, arrives_at, status, version";
+
 function rowToFlight(row: FlightRow): Flight {
   return {
     id: row.id,
@@ -183,7 +186,7 @@ export function createFlightsRouter(db: Database, server: Server): Router {
 
   router.get("/", async (_request, response) => {
     const rows = await db.all<FlightRow>(
-      "SELECT id, aircraft_id, origin_id, destination_id, departs_at, arrives_at, status, version FROM flights",
+      `SELECT ${FLIGHT_SELECT_COLUMNS} FROM flights`,
     );
     const flights = rows
       .map(rowToFlight)
@@ -229,7 +232,7 @@ export function createFlightsRouter(db: Database, server: Server): Router {
         if (idempotency[0].request_body !== requestBody)
           return { kind: "key_reused" as const };
         const existing = await tx.all<FlightRow>(
-          "SELECT id, aircraft_id, origin_id, destination_id, departs_at, arrives_at, status, version FROM flights WHERE id = ?",
+          `SELECT ${FLIGHT_SELECT_COLUMNS} FROM flights WHERE id = ?`,
           idempotency[0].flight_id,
         );
         return {
@@ -239,7 +242,7 @@ export function createFlightsRouter(db: Database, server: Server): Router {
       }
 
       const scheduled = await tx.all<FlightRow>(
-        "SELECT id, aircraft_id, origin_id, destination_id, departs_at, arrives_at, status, version FROM flights WHERE aircraft_id = ? AND status = 'scheduled'",
+        `SELECT ${FLIGHT_SELECT_COLUMNS} FROM flights WHERE aircraft_id = ? AND status = 'scheduled'`,
         flightRequest.aircraftId,
       );
       const candidate: Flight = {
@@ -307,7 +310,7 @@ export function createFlightsRouter(db: Database, server: Server): Router {
 
     const result = await db.transaction(async (tx) => {
       const rows = await tx.all<FlightRow>(
-        "SELECT id, aircraft_id, origin_id, destination_id, departs_at, arrives_at, status, version FROM flights WHERE id = ?",
+        `SELECT ${FLIGHT_SELECT_COLUMNS} FROM flights WHERE id = ?`,
         request.params.id,
       );
       if (!rows.length) return { kind: "not_found" as const };
@@ -340,7 +343,7 @@ export function createFlightsRouter(db: Database, server: Server): Router {
         arrivesAt,
       };
       const scheduled = await tx.all<FlightRow>(
-        "SELECT id, aircraft_id, origin_id, destination_id, departs_at, arrives_at, status, version FROM flights WHERE aircraft_id = ? AND status = 'scheduled'",
+        `SELECT ${FLIGHT_SELECT_COLUMNS} FROM flights WHERE aircraft_id = ? AND status = 'scheduled'`,
         current.aircraftId,
       );
       const conflict = findAircraftConflict(

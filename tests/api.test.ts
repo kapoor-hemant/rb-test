@@ -1,13 +1,7 @@
 // Public tests of the API: a few sanity checks, not the graded tests. Add your own.
 import { afterEach, beforeEach, expect, test } from "vitest";
 import { startServer, type TestServer } from "./support/server.ts";
-
-const FLIGHT = {
-  aircraftId: "a1",
-  originId: "LAX",
-  destinationId: "SFO",
-  departsAt: "2026-12-07T14:30:00.000Z",
-};
+import { VALID_FLIGHT_REQUEST as FLIGHT } from "./fixtures.ts";
 
 let server: TestServer;
 beforeEach(async () => {
