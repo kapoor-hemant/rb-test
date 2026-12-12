@@ -381,6 +381,9 @@ export function FlightBoard() {
                     <tbody>
                         {visibleFlights.map((flight) => {
                             const registration = aircraft.find((item) => item.id === flight.aircraftId)?.registration ?? flight.aircraftId;
+                            const flightMutationPending =
+                                reschedulePendingIds.has(flight.id) ||
+                                cancelPendingIds.has(flight.id);
                             return (
                                 <tr key={flight.id}>
                                     <td>{registration}</td>
@@ -398,7 +401,7 @@ export function FlightBoard() {
                                             <>
                                                 <button
                                                     type="button"
-                                                    disabled={reschedulePendingIds.has(flight.id)}
+                                                    disabled={flightMutationPending}
                                                     onClick={() => {
                                                         setEditingId(flight.id);
                                                         setEditingVersion(flight.version);
@@ -409,7 +412,7 @@ export function FlightBoard() {
                                                 </button>
                                                 <button
                                                     type="button"
-                                                    disabled={cancelPendingIds.has(flight.id)}
+                                                    disabled={flightMutationPending}
                                                     onClick={() => void cancelFlight(flight)}
                                                 >
                                                     {cancelPendingIds.has(flight.id) ? 'Cancelling...' : 'Cancel flight'}

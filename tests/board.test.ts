@@ -467,3 +467,49 @@ test("cancel controls disable only for the flight being cancelled", async () => 
     expect(within(firstRow).getByRole("button", { name: "Cancel flight" })).toBeTruthy();
   });
 });
+
+test("reschedule disables both actions for only that flight until it settles", async () => {
+  board = await openBoard(async (server) => {
+    await server.book({
+      aircraftId: "a1",
+      originId: "LAX",
+      destinationId: "SFO",
+      departsAt: "2026-12-07T14:30:00.000Z",
+    });
+    await server.book({
+      aircraftId: "a2",
+      originId: "SEA",
+      destinationId: "DEN",
+      departsAt: "2026-12-08T09:00:00.000Z",
+    });
+  });
+
+  await waitFor(() => {
+    board.row("RB-101", "LAX", "SFO", "2026-12-07 14:30", "Scheduled");
+    board.row("RB-102", "SEA", "DEN", "2026-12-08 09:00", "Scheduled");
+  });
+  const firstRow = board.row("RB-101", "LAX", "SFO", "2026-12-07 14:30", "Scheduled");
+  const secondRow = board.row("RB-102", "SEA", "DEN", "2026-12-08 09:00", "Scheduled");
+
+  await board.user.click(within(firstRow).getByRole("button", { name: "Reschedule" }));
+  const input = within(firstRow).getByLabelText("New departure (UTC)");
+  await board.user.clear(input);
+  await board.user.type(input, "2026-12-07T15:30");
+
+  board.loseNextAnswer("PATCH");
+  await board.user.click(within(firstRow).getByRole("button", { name: "Save" }));
+
+  await waitFor(() => {
+    expect((within(firstRow).getByRole("button", { name: "Reschedule" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((within(firstRow).getByRole("button", { name: "Cancel flight" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((within(firstRow).getByRole("button", { name: "Saving..." }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  expect((within(secondRow).getByRole("button", { name: "Reschedule" }) as HTMLButtonElement).disabled).toBe(false);
+  expect((within(secondRow).getByRole("button", { name: "Cancel flight" }) as HTMLButtonElement).disabled).toBe(false);
+
+  await waitFor(() => {
+    expect((within(firstRow).getByRole("button", { name: "Reschedule" }) as HTMLButtonElement).disabled).toBe(false);
+    expect((within(firstRow).getByRole("button", { name: "Cancel flight" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+});
