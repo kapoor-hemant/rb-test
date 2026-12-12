@@ -1,11 +1,12 @@
 // Public tests of the API: a few sanity checks, not the graded tests. Add your own.
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { Response as ServerResponse } from "express";
+import { ServerResponse as NodeServerResponse } from "node:http";
 import { EventSource } from "eventsource";
 import { setTimeout as sleep } from "node:timers/promises";
 import { startServer, type TestServer } from "./support/server.ts";
 import { VALID_FLIGHT_REQUEST as FLIGHT } from "./fixtures.ts";
-import { notifySubscribers } from "../server/flights.ts";
+import { heartbeatSubscribers, notifySubscribers } from "../server/flights.ts";
 
 let server: TestServer;
 beforeEach(async () => {
@@ -505,7 +506,7 @@ test("SSE notifies only for a new booking, not an idempotent replay", async () =
   }
 });
 
-test("notification write failures do not prevent POST or PATCH success", async () => {
+test("subscriber helper removes failed and unusable subscribers and reaches healthy ones", () => {
   const brokenDestroy = vi.fn();
   const broken = {
     destroyed: false,
@@ -527,23 +528,93 @@ test("notification write failures do not prevent POST or PATCH success", async (
   expect(subscribers.has(broken)).toBe(false);
   expect(subscribers.has(healthy)).toBe(true);
   expect(healthyWrite).toHaveBeenCalledWith("data: refresh\n\n");
+  expect(brokenDestroy).toHaveBeenCalledOnce();
+});
 
-  const booking = await server.book(FLIGHT, "notification-post-key");
-  expect(booking.status).toBe(201);
+test("subscriber helper removes already unusable subscribers", () => {
+  const destroyed = {
+    destroyed: true,
+    writableEnded: false,
+    write: vi.fn(),
+  } as unknown as ServerResponse;
+  const ended = {
+    destroyed: false,
+    writableEnded: true,
+    write: vi.fn(),
+  } as unknown as ServerResponse;
+  const healthyWrite = vi.fn(() => true);
+  const healthy = {
+    destroyed: false,
+    writableEnded: false,
+    write: healthyWrite,
+  } as unknown as ServerResponse;
+  const subscribers = new Set<ServerResponse>([destroyed, ended, healthy]);
 
   notifySubscribers(subscribers);
-  expect(healthyWrite).toHaveBeenCalledTimes(2);
+  expect(subscribers).toEqual(new Set([healthy]));
+  expect(healthyWrite).toHaveBeenCalledOnce();
+});
 
-  const changed = await server.change(booking.body.id, {
-    version: 1,
-    departsAt: "2026-12-07T15:30:00.000Z",
+test("heartbeat failures remove broken subscribers without blocking healthy ones", () => {
+  const brokenDestroy = vi.fn(() => {
+    throw new Error("destroy failed");
   });
-  expect(changed.status).toBe(200);
+  const broken = {
+    destroyed: false,
+    writableEnded: false,
+    write: vi.fn(() => {
+      throw new Error("heartbeat write failed");
+    }),
+    destroy: brokenDestroy,
+  } as unknown as ServerResponse;
+  const healthyWrite = vi.fn(() => true);
+  const healthy = {
+    destroyed: false,
+    writableEnded: false,
+    write: healthyWrite,
+  } as unknown as ServerResponse;
+  const subscribers = new Set<ServerResponse>([broken, healthy]);
 
-  notifySubscribers(subscribers);
-  expect(healthyWrite).toHaveBeenCalledTimes(3);
+  expect(() => heartbeatSubscribers(subscribers)).not.toThrow();
+  expect(subscribers).toEqual(new Set([healthy]));
+  expect(healthyWrite).toHaveBeenCalledWith(": heartbeat\n\n");
+});
 
-  const replay = await server.book(FLIGHT, "notification-post-key");
-  expect(replay.status).toBe(201);
-  expect(replay.body.id).toBe(booking.body.id);
+test("real POST and PATCH successes survive notification write failure", async () => {
+  const events = new EventSource(`${server.url}/api/flights/events`);
+  await new Promise<void>((resolve, reject) => {
+    events.onopen = () => resolve();
+    events.onerror = () => reject(new Error("SSE connection failed"));
+  });
+
+  const brokenWrite = vi.spyOn(
+    NodeServerResponse.prototype,
+    "write",
+  ).mockImplementation(function (
+    this: NodeServerResponse,
+    chunk: unknown,
+  ): boolean {
+    if (typeof chunk === "string" && chunk.startsWith("data: refresh")) {
+      throw new Error("subscriber disconnected");
+    }
+    return true;
+  });
+
+  try {
+    const booking = await server.book(FLIGHT, "notification-isolation-key");
+    expect(booking.status).toBe(201);
+
+    const replay = await server.book(FLIGHT, "notification-isolation-key");
+    expect(replay.status).toBe(201);
+    expect(replay.body.id).toBe(booking.body.id);
+
+    const changed = await server.change(booking.body.id, {
+      version: 1,
+      departsAt: "2026-12-07T15:30:00.000Z",
+    });
+    expect(changed.status).toBe(200);
+  } finally {
+    brokenWrite.mockRestore();
+    events.close();
+  }
 });

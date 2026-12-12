@@ -28,14 +28,17 @@ interface IdempotencyRow {
   flight_id: string;
 }
 
-export function notifySubscribers(subscribers: Set<Response>): void {
+export function notifySubscribers(
+  subscribers: Set<Response>,
+  payload = "data: refresh\n\n",
+): void {
   for (const subscriber of [...subscribers]) {
     try {
       if (subscriber.destroyed || subscriber.writableEnded) {
         subscribers.delete(subscriber);
         continue;
       }
-      subscriber.write("data: refresh\n\n");
+      subscriber.write(payload);
     } catch {
       subscribers.delete(subscriber);
       try {
@@ -45,6 +48,10 @@ export function notifySubscribers(subscribers: Set<Response>): void {
       }
     }
   }
+}
+
+export function heartbeatSubscribers(subscribers: Set<Response>): void {
+  notifySubscribers(subscribers, ": heartbeat\n\n");
 }
 
 const FLIGHT_SELECT_COLUMNS =
@@ -197,7 +204,7 @@ export function createFlightsRouter(db: Database, server: Server): Router {
   });
 
   const heartbeat = setInterval(() => {
-    for (const subscriber of subscribers) subscriber.write(": heartbeat\n\n");
+    heartbeatSubscribers(subscribers);
   }, 15_000);
   heartbeat.unref();
   server.on("close", () => clearInterval(heartbeat));
